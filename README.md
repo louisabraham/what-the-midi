@@ -85,28 +85,36 @@ Tests: `uv run pytest`.
 
 ## How it works
 
-### Melody extraction and polyphony
+### Melody extraction: one melody per voice
 
 [symusic](https://github.com/Yikai-Liao/symusic) (a C++ MIDI parser)
 reads the files. When symusic refuses a file (for example a data byte
 above 127), [mido](https://github.com/mido/mido) reads it and clips the
 bad bytes. Python processes parse the files in parallel.
 
-The index stores one sequence of notes per file: the highest note at
-each note onset, over all the tracks except drums. Chords become their
-top note. This sequence is not always the melody that a listener hears:
+The index holds the voices of each file: one voice per track (a MIDI
+track and channel), the highest note at each onset of that track
+(`parse_voices` in `whatthemidi/midi.py`). Drums are left out, and so
+are bass lines: a voice whose notes are under C3 on average, unless all
+the voices of the file are. The same voice in several files is one index
+entry; its card shows the name of the track ("♪ Vocal") or its
+instrument.
 
-- When the melody holds a note and another voice plays a new note, that
-  note goes into the sequence (for example a left hand note under a long
-  right hand note).
-- When the melody is not the top voice (a bass line, an inner voice),
-  the sequence does not contain it.
+Measured on the 4,324 pop files of Lakh `clean_midi` with a melody track
+named "Melody", "Vocal" or similar:
 
-A rule that uses durations (`skyline()` in `whatthemidi/midi.py`: drop
-a note that starts under a higher note that still sounds) removes the
-first problem for songs, but also removes the inner voices of keyboard
-music that a listener hears (Bach, Scarlatti). It is off by default.
-The approximate search handles the first problem instead.
+| Rule | 8-note sequences of the melody in the index | Notes indexed |
+| --- | --- | --- |
+| highest note at each onset, all tracks (the rule before) | 2.4 % | x1.00 |
+| one line per voice, without bass (now) | 99.9 % | x1.21 |
+| one line per voice | 100 % | x1.54 |
+
+The rule before lost the melody of most songs: the guitar and piano
+notes fill every held melody note, so the top line is mostly
+accompaniment. A match must now stay inside one voice: a tune that moves
+from one instrument to another is not found exactly. The approximate
+search still helps for solo piano (one voice with chords) and for wrong
+notes in a query.
 
 ### Index
 
@@ -225,13 +233,9 @@ And the search of the server, for scripts (the CLI uses it):
 
 ## Limitations
 
-- A melody that is not the top voice is not in the index (see
-  "Melody extraction and polyphony").
+- A tune that moves from one instrument to another during the query is
+  not found exactly (see "Melody extraction").
 - The ranking uses only the number of matches in each file and the
   number of copies of its melody. Different arrangements of a song are
   different melodies, so their copies are not added together.
 
-## TODO
-
-- Index each track separately, to find melodies that are not the top
-  voice
