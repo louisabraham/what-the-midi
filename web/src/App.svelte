@@ -25,26 +25,17 @@
   let error = $state(null);
   let loading = $state(false);
   let info = $state(null);
-  let opened = $state(null); // {backend, ms} or {error}
+  let opened = $state(null); // {ms} or {error}
   let requestId = 0;
 
-  // one backend object per id, opened at the first use
+  // one backend per id, opened at its first use: {backend, info, ms}
   const backends = new Map();
   function backendOf(id) {
     if (!backends.has(id)) {
       const t = performance.now();
-      const p = BACKENDS.find((b) => b.id === id).load().then(async (b) => {
-        const i = await b.info();
-        if (id === backendId) {
-          info = i;
-          opened = { ms: performance.now() - t };
-        }
-        return b;
-      });
-      p.catch((e) => {
-        backends.delete(id);
-        if (id === backendId) opened = { error: e.message };
-      });
+      const p = BACKENDS.find((b) => b.id === id).load()
+        .then(async (backend) => ({ backend, info: await backend.info(), ms: performance.now() - t }));
+      p.catch(() => backends.delete(id));
       backends.set(id, p);
     }
     return backends.get(id);
@@ -54,7 +45,10 @@
     const id = backendId;
     try { localStorage.setItem('backend', id); } catch { /* private window */ }
     info = opened = null;
-    backendOf(id).then((b) => b.info()).then((i) => { if (id === backendId) info = i; }, () => {});
+    backendOf(id).then(
+      (b) => { if (id === backendId) { info = b.info; opened = { ms: b.ms }; } },
+      (e) => { if (id === backendId) opened = { error: e.message }; },
+    );
   });
 
   async function run(q, octave, transpose, id) {
@@ -74,7 +68,7 @@
     loading = true;
     try {
       const notes = parseQuery(q);
-      const backend = await backendOf(id);
+      const { backend } = await backendOf(id);
       const before = { ...backend.stats };
       const result = await search(backend, { notes, octave, transpose });
       if (rid !== requestId) return;

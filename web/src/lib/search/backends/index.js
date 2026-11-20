@@ -29,7 +29,7 @@ export const BACKENDS = [
   },
   env.VITE_HAS_READER !== false && {
     id: 'sqlite',
-    label: 'SQLite',
+    label: 'SQLite in browser',
     about: 'FTS5 in SQLite (WebAssembly), read from a bucket with range GETs, no server',
     load: async () => (await import('./sqlite.js')).sqliteBackend(config.sqliteBase, config.sqliteDb),
   },
