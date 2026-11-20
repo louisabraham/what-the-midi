@@ -23,25 +23,33 @@ def main(argv=None):
     p.add_argument("-n", "--limit", type=int, default=10)
     p.add_argument("--json", action="store_true", help="print the raw result")
 
+    p = sub.add_parser("summarize", help="write the arrays of the server primitives (whatthemidi/summary.py)")
+    p.add_argument("db_dir")
+    p.add_argument("--modes", nargs="*", default=None, help="default: all")
+
     p = sub.add_parser("serve", help="run the web app")
     p.add_argument("db_dir")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--static", default=None, help="frontend directory (default: web/dist)")
 
-    p = sub.add_parser("static", help="write a static index, for a frontend that reads it from S3")
-    p.add_argument("db_dir", help="an index with one part, or the shard of bench/fts5.py")
+    p = sub.add_parser("static", help="write a static index, for the web app with no server (S3, R2)")
+    p.add_argument("db_dir", help="an index, one part or several")
     p.add_argument("out_dir")
-    p.add_argument("--mode", default="exact", choices=["exact", "octave", "transpose", "transpose_octave"])
+    p.add_argument("--modes", nargs="*", default=None, help="default: all; the manifest keeps the modes built before")
     p.add_argument("--leaf", type=int, default=4096, help="suffixes per leaf")
     p.add_argument("--fanout", type=int, default=256, help="children per internal node")
     p.add_argument("--root-max", type=int, default=None, help="children of the root (default: fanout)")
-    p.add_argument("--key-min", type=int, default=0, help="notes of each key, at least")
-    p.add_argument("--part-mib", type=int, default=4096,
-                   help="size of the files, at most (default and maximum: 4096, so 1 file per level "
-                        "for a shard, the fastest on S3; 64 for GitHub Pages)")
-    p.add_argument("--names-from", default=None,
-                   help="the index part with names.json, for the shard of bench/fts5.py")
+    p.add_argument("--key-min", type=int, default=0, help="values of each key, at least")
+    p.add_argument("--part-mib", type=int, default=256,
+                   help="size of the files, at most (default 256: a CDN caches them; maximum 4096)")
+
+    p = sub.add_parser("sqlite", help="write the SQLite databases of the web app (one per mode, one of files)")
+    p.add_argument("db_dir")
+    p.add_argument("out_dir")
+    p.add_argument("--name", required=True, help="prefix of the database files and ids, e.g. what-the-midi-dev")
+    p.add_argument("--modes", nargs="*", default=None, help="default: all")
+    p.add_argument("--no-files", action="store_true", help="do not write <name>-files.sqlite")
 
     p = sub.add_parser("serve-static", help="serve a static index on HTTP, with range requests and CORS")
     p.add_argument("out_dir")
@@ -77,19 +85,37 @@ def main(argv=None):
             times = ", ".join(f"{p['sec']:.1f}s" for p in r["positions"])
             print(f"{r['occurrences']:4d}  {r['file']}  ({times})")
 
+    elif args.command == "summarize":
+        from pathlib import Path
+
+        from .index import MODES
+        from .summary import summarize
+
+        parts = sorted(Path(args.db_dir).glob("part-*")) or [Path(args.db_dir)]
+        offset = 0
+        for part in parts:
+            for mode in args.modes or MODES:
+                summarize(part, mode, offset)
+            offset += len(json.loads((part / "names.json").read_text()))
+
     elif args.command == "serve":
         from .server import DEFAULT_STATIC, serve
 
         serve(args.db_dir, args.host, args.port, args.static or DEFAULT_STATIC)
 
     elif args.command == "static":
-        from .static import build, load_names
+        from .index import MODES
+        from .static import build
 
-        names, titles = load_names(args.db_dir, args.names_from)
-        stats = build(args.db_dir, args.out_dir, mode=args.mode, leaf=args.leaf, fanout=args.fanout,
-                      root_max=args.root_max, key_min=args.key_min,
-                      part_bytes=args.part_mib << 20, names=names, titles=titles)
+        stats = build(args.db_dir, args.out_dir, modes=args.modes or MODES, leaf=args.leaf, fanout=args.fanout,
+                      root_max=args.root_max, key_min=args.key_min, part_bytes=args.part_mib << 20)
         print(json.dumps(stats, indent=1))
+
+    elif args.command == "sqlite":
+        from .index import MODES
+        from .sqlite_export import build
+
+        print(json.dumps(build(args.db_dir, args.out_dir, args.name, args.modes or MODES, not args.no_files), indent=1))
 
     elif args.command == "serve-static":
         from .static import serve

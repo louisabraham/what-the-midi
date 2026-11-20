@@ -9,8 +9,11 @@ from aiohttp import web
 
 from .index import MAX_CONTEXT, MAX_LIMIT, MAX_QUERY_NOTES, MODES, Database, MultiDatabase, open_database
 from .notes import NoteError, midi_to_name, parse_query
+from .summary import FILES_CAP, K
 
 DB = web.AppKey("db", Database | MultiDatabase)
+NAME = web.AppKey("name", str)
+MAX_RECORDS = 500  # files per /api/records request
 DEFAULT_STATIC = Path(__file__).resolve().parent.parent / "web" / "dist"
 
 
@@ -83,9 +86,66 @@ async def context(request):
     return web.json_response({"doc": doc, "file": db.names[doc], "source": db.source(doc), **result})
 
 
-def make_app(db: Database, static_dir=DEFAULT_STATIC) -> web.Application:
-    app = web.Application()
+# ---------------------------------------------------------------- primitives of the web app
+# The search runs in the browser (web/src/lib/search/core.js) on the same
+# primitives for every backend: this server, the static index, SQLite.
+
+
+async def _body(request):
+    try:
+        return await request.json()
+    except ValueError:
+        raise web.HTTPBadRequest(text="the body must be JSON")
+
+
+async def info(request):
+    db = request.app[DB]
+    return web.json_response({
+        "name": request.app[NAME], "files": db.meta["files"], "notes": db.meta["notes"],
+        "modes": list(MODES), "cap": MAX_QUERY_NOTES, "k": K, "files_cap": FILES_CAP,
+    })
+
+
+MAX_PATTERNS = 64  # patterns per /api/find request
+MAX_ALL = 5_000  # all_cap: the most files that /api/find lists for one pattern
+
+
+async def find(request):
+    """POST {mode, patterns: [[values]], k, all_cap} -> [{files, ids, families}]:
+    the number of files with each pattern, the k smallest file ids (or, with
+    all_cap, all of them, or null if more than all_cap), and their families."""
+    db, body = request.app[DB], await _body(request)
+    try:
+        k = max(1, min(int(body.get("k", K)), K))
+        all_cap = max(0, min(int(body.get("all_cap", 0)), MAX_ALL))
+        patterns = [[int(v) for v in p] for p in body["patterns"]][:MAX_PATTERNS]
+        result = await _run(db.find_files, body["mode"], patterns, k, all_cap)
+        if not all_cap:
+            for r in result:
+                r["families"] = db.families_of(r["ids"])
+    except (KeyError, TypeError, ValueError) as e:
+        return _error(str(e))
+    return web.json_response(result)
+
+
+async def records(request):
+    """POST {ids} -> [record]: name, metadata, pitches, ticks and tempo of each file."""
+    db, body = request.app[DB], await _body(request)
+    try:
+        ids = [int(i) for i in body["ids"]][:MAX_RECORDS]
+        result = await _run(db.records, ids)
+    except (KeyError, TypeError, ValueError) as e:
+        return _error(str(e))
+    return web.json_response(result)
+
+
+def make_app(db: Database, static_dir=DEFAULT_STATIC, name="") -> web.Application:
+    app = web.Application(client_max_size=1 << 20)
     app[DB] = db
+    app[NAME] = name
+    app.router.add_get("/api/info", info)
+    app.router.add_post("/api/find", find)
+    app.router.add_post("/api/records", records)
     app.router.add_get("/api/stats", stats)
     app.router.add_get("/api/search", search)
     app.router.add_get("/api/context", context)
@@ -117,4 +177,4 @@ async def _file(path, request):
 
 
 def serve(db_dir, host="127.0.0.1", port=8765, static_dir=DEFAULT_STATIC):
-    web.run_app(make_app(open_database(db_dir), static_dir), host=host, port=port)
+    web.run_app(make_app(open_database(db_dir), static_dir, Path(db_dir).name), host=host, port=port)

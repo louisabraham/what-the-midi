@@ -1,4 +1,4 @@
-// The static index (whatthemidi/static.py, web/src/lib/static-index.js) on
+// The static index (whatthemidi/static.py version 2, web/src/lib/static-index.js) on
 // the queries of bench/fts5.py, with the same stores and the same visitors
 // as bench/cold.mjs, to compare with the reader of reduck-sqlite.
 //
@@ -94,10 +94,11 @@ function notesOf(q) {
 const queries = JSON.parse(readFileSync(a.queries, 'utf8')).map((q, i) => ({ label: q.label ?? `q${i}`, ...q, notes: notesOf(q) }));
 const ms = (t) => performance.now() - t;
 const snap = (ix) => ({ ...ix.stats });
-const diff = (x, y) => ({ gets: y.gets - x.gets, bytes: y.bytes - x.bytes, rounds: y.rounds - x.rounds, checks: y.checks - x.checks });
+const diff = (x, y) => ({ gets: y.requests - x.requests, bytes: y.bytes - x.bytes, rounds: y.rounds - x.rounds, checks: y.checks - x.checks });
 
+/** The exact search of the version 2 index: the number of files and the first 50 file ids. */
 async function search(ix, q) {
-  const r = await ix.search(q.notes);
+  const r = await ix.find(q.mode ?? 'exact', q.notes, 50);
   if (r.files !== q.files || (q.matches !== undefined && r.matches !== q.matches)) {
     throw new Error(`${q.label} [${q.notes}]: ${r.matches} matches in ${r.files} files, expected ${q.matches} in ${q.files}`);
   }

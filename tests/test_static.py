@@ -1,8 +1,8 @@
 """The static index (whatthemidi/static.py) read by web/src/lib/static-index.js
-must find the same matches and files as a brute-force search."""
+must give the numbers of files and the first files of a brute-force search, in
+the 4 modes, and the records of the files."""
 
 import json
-import random
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,12 +11,15 @@ import numpy as np
 import pytest
 
 from tests.conftest import write_midi
+from tests.test_index import brute_force
 from whatthemidi import static
+from whatthemidi.index import MODES, encode_query
 from whatthemidi.index import build as build_index
-from whatthemidi.static import build, load_names
+from whatthemidi.static import build
 
 ROOT = Path(__file__).resolve().parent.parent
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+MODE = {(0, 0): "exact", (1, 0): "octave", (0, 1): "transpose", (1, 1): "transpose_octave"}
 
 
 @pytest.fixture(scope="module")
@@ -31,93 +34,115 @@ def two_parts(tmp_path_factory, melodies):
     return root / "db"
 
 
-def check(out, rows, tmp_path):
-    queries = tmp_path / "queries.json"
-    queries.write_text(json.dumps(rows))
-    run = subprocess.run(["node", "bench/static.mjs", "--dir", str(out), "--run", "check",
-                          "--queries", str(queries)], cwd=ROOT, capture_output=True, text=True)
-    assert run.returncode == 0, run.stderr
+def names_of(src):
+    parts = sorted(Path(src).glob("part-*")) or [Path(src)]
+    return [n for d in parts for n in json.loads((d / "names.json").read_text())]
 
 
-def brute_force(melodies, query):
-    """(matches, files) of an exact query."""
-    k, matches, files = len(query), 0, 0
-    for pitches in melodies.values():
-        n = sum(pitches[i : i + k] == query for i in range(len(pitches) - k + 1))
-        matches += n
-        files += n > 0
-    return matches, files
+def expected(melodies, names, k):
+    """Queries in the 4 modes with their brute-force files and first k file ids."""
+    import random
 
-
-def expected(melodies):
     rng = random.Random(3)
     long = [p for p in melodies.values() if len(p) >= 8]
-    qs = []
-    for _ in range(150):
-        p = rng.choice(long)
-        k = rng.randint(1, min(len(p), 40))
-        i = rng.randint(0, len(p) - k)
-        qs.append(p[i : i + k])
-    qs += [[rng.choice([48, 60, 62, 64, 67, 72]) for _ in range(rng.randint(1, 6))] for _ in range(80)]
-    qs += [[60] * k for k in (1, 2, 3, 8, 64)] + [[0], [127], [61, 61]]
-    return [dict(zip(("matches", "files"), brute_force(melodies, q)), notes=q) for q in qs]
+    qs = [p[i : i + n] for p in (rng.choice(long) for _ in range(120))
+          for n in [rng.randint(1, min(len(p), 12))] for i in [rng.randint(0, len(p) - n)]]
+    qs += [[rng.choice([48, 60, 62, 64, 67, 72]) for _ in range(rng.randint(1, 6))] for _ in range(40)]
+    qs += [[60] * n for n in (1, 2, 3, 8, 64)] + [[0], [127], [61, 61]]
+    rows = []
+    for q in qs:
+        for (octave, transpose), mode in MODE.items():
+            if transpose and len(q) < 2:
+                continue
+            found = brute_force(melodies, q, octave, transpose)
+            ids = sorted({names.index(name) for name, _ in found})
+            rows.append({"mode": mode, "notes": encode_query(q, mode).tolist(), "matches": len(found),
+                         "files": len(ids), "ids": ids[:k], "all": ids})
+    return rows
 
 
-@pytest.mark.parametrize("leaf, fanout, key_min, part_bytes", [
-    (4, 3, 0, 64),  # many levels, many reads between 2 leaves, many parts
-    (16, 4, 5, 1 << 20),
-    (4096, 256, 0, 64 << 20),  # the default: one leaf
+def run_node(out, rows, tmp_path, k):
+    queries = tmp_path / "queries.json"
+    queries.write_text(json.dumps(rows))
+    script = f"""
+        import {{ readFileSync }} from 'node:fs';
+        import {{ StaticIndex }} from './web/src/lib/static-index.js';
+        import {{ open, readFile }} from 'node:fs/promises';
+        const dir = {json.dumps(str(out))};
+        const store = {{
+          get: async (key) => new Uint8Array(await readFile(dir + '/' + key)),
+          getRange: async (key, off, n) => {{
+            const f = await open(dir + '/' + key); const b = new Uint8Array(n);
+            await f.read(b, 0, n, off); await f.close(); return b;
+          }},
+        }};
+        const ix = await StaticIndex.open(store);
+        const out = [];
+        for (const q of JSON.parse(readFileSync({json.dumps(str(queries))}, 'utf8'))) {{
+          const r = await ix.find(q.mode, q.notes, {k});
+          const all = await ix.findAll(q.mode, q.notes, 6);
+          out.push({{ ...r, all }});
+        }}
+        const records = await ix.records([0, ix.manifest.files - 1]);
+        console.log(JSON.stringify({{ out, records }}));
+    """
+    run = subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    return json.loads(run.stdout)
+
+
+def check(src, out, melodies, tmp_path, k):
+    names = names_of(src)
+    rows = expected(melodies, names, k)
+    assert sum(r["files"] > 0 for r in rows) > 300
+    got = run_node(out, rows, tmp_path, k)
+    for want, r in zip(rows, got["out"]):
+        assert (r["matches"], r["files"], r["ids"]) == (want["matches"], want["files"], want["ids"]), want
+        assert r["all"]["files"] == want["files"] or (r["all"]["ids"] is None and want["files"] > 6), want
+        assert r["all"]["ids"] == (want["all"] if want["files"] <= 6 else None), want
+    for rec in got["records"]:
+        assert rec["pitches"] == melodies[rec["name"]]
+        assert len(rec["ticks"]) == len(rec["pitches"]) and rec["ticks"] == sorted(rec["ticks"])
+        assert rec["ppq"] > 0 and rec["tempo"]["ticks"][0] == 0
+
+
+@pytest.mark.parametrize("leaf, fanout, key_min, part_bytes, k", [
+    (4, 3, 0, 64, 3),  # many levels, many children between 2 leaves, many parts
+    (16, 4, 5, 1 << 20, 5),
+    (4096, 256, 0, 64 << 20, 50),  # the default: one leaf
 ])
-def test_reader_equals_brute_force(tmp_path, db_dir, melodies, leaf, fanout, key_min, part_bytes):
+def test_reader_equals_brute_force(tmp_path, db_dir, melodies, leaf, fanout, key_min, part_bytes, k):
     out = tmp_path / "static"
-    build(db_dir, out, leaf=leaf, fanout=fanout, key_min=key_min, part_bytes=part_bytes, progress=False)
-    rows = expected(melodies)
-    assert sum(r["matches"] > 0 for r in rows) > 100
-    check(out, rows, tmp_path)
+    build(db_dir, out, leaf=leaf, fanout=fanout, key_min=key_min, part_bytes=part_bytes, k=k, progress=False)
+    assert set(json.loads((out / "manifest.json").read_text())["modes"]) == set(MODES)
+    check(db_dir, out, melodies, tmp_path, k)
 
 
 def test_two_parts_and_groups(tmp_path, two_parts, melodies, monkeypatch):
     """An index of 2 parts gives one static index of all the files, also
     when the dup pairs are sorted in many groups of files."""
-    monkeypatch.setattr(static, "GROUP", 100)
+    import whatthemidi.summary as summary
+
+    monkeypatch.setattr(summary, "GROUP", 100)
     out = tmp_path / "static"
-    stats = build(two_parts, out, leaf=16, fanout=4, progress=False)
+    stats = build(two_parts, out, leaf=16, fanout=4, part_bytes=256, k=4, progress=False)
     assert stats["notes"] == sum(len(p) + 1 for p in melodies.values() if p)
-    check(out, expected(melodies), tmp_path)
+    check(two_parts, out, melodies, tmp_path, 4)
 
 
-@pytest.mark.parametrize("source", ["db_dir", "two_parts"])
-def test_files_and_text(tmp_path, request, melodies, source):
-    db_dir = request.getfixturevalue(source)
+def test_modes_one_at_a_time(tmp_path, db_dir):
     out = tmp_path / "static"
-    names, titles = load_names(db_dir)
-    build(db_dir, out, leaf=8, fanout=4, part_bytes=128, names=names, titles=titles,
-          files_chunk_notes=37, progress=False)
-    query = next(p for p in melodies.values() if len(p) >= 30)[10:14]
-    script = f"""
-        import {{ StaticIndex, httpStore }} from './web/src/lib/static-index.js';
-        import {{ readFile, open }} from 'node:fs/promises';
-        const dir = {json.dumps(str(out))};
-        const store = {{
-          get: async (k) => new Uint8Array(await readFile(dir + '/' + k)),
-          getRange: async (k, off, n) => {{
-            const f = await open(dir + '/' + k); const b = new Uint8Array(n);
-            await f.read(b, 0, n, off); await f.close(); return b;
-          }},
-        }};
-        const ix = await StaticIndex.open(store);
-        const r = await ix.search({json.dumps(query)}, {{ limit: 1000 }});
-        const files = await ix.files(r.positions);
-        const texts = await Promise.all(r.positions.map((p) => ix.text(p, {len(query)})));
-        console.log(JSON.stringify({{ files, texts: texts.map((t) => [...t]) }}));
-    """
-    run = subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, capture_output=True, text=True)
-    assert run.returncode == 0, run.stderr
-    got = json.loads(run.stdout)
-    found = {(f["name"], f["offset"]) for f in got["files"]}
-    want = {(name, i) for name, p in melodies.items() for i in range(len(p) - 3) if p[i : i + 4] == query}
-    assert found == want
-    assert all(t == query for t in got["texts"])
-    assert all(f["end"] - f["start"] == len(melodies[f["name"]]) for f in got["files"])
-    doc_starts = static.load_source(db_dir)[2]
-    assert all(f["start"] in doc_starts for f in got["files"])
+    build(db_dir, out, modes=["exact"], leaf=8, fanout=4, progress=False)
+    build(db_dir, out, modes=["octave"], leaf=8, fanout=4, progress=False)
+    assert set(json.loads((out / "manifest.json").read_text())["modes"]) == {"exact", "octave"}
+
+
+def test_varints():
+    values = np.array([0, 1, 127, 128, 300, 2**21, 2**28 + 5, 2**34], dtype=np.uint64)
+    data, nbytes = static.varints(values)
+    out, o = [], 0
+    for n in nbytes:
+        v = sum((int(b) & 0x7F) << (7 * j) for j, b in enumerate(data[o : o + n]))
+        out.append(v)
+        o += n
+    assert out == values.tolist()

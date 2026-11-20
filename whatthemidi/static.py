@@ -1,44 +1,45 @@
-"""Static index: the suffix array of one search mode, cut into blocks that a
-browser reads with HTTP range requests (S3, a CDN, any static host), with no
-server. The reader is web/src/lib/static-index.js.
+"""Static index: the search of the web app on a static host (S3, R2, a CDN),
+with no server. A browser reads it with HTTP range requests; the reader is
+web/src/lib/static-index.js. Version 2: the 4 search modes, the first files
+of a range with no extra read, and the data of the score and the player.
 
-Files (integers are little-endian):
+Files (integers are little-endian; a "part" is one object of at most
+part_bytes, and nothing is split between 2 parts):
 
-    manifest.json     sizes and file names
-    root.bin          the root node
-    L<k>-<part>.bin   the nodes of level k, one after the other; level 0 holds the leaves
-    text-<part>.bin   the text, 1 byte per note: to check a key and show the notes of a match
-    dup-<part>.bin    dup[r] for each rank r, to count the files of a large match
-    files-<k>.json    names and titles of the files with notes in positions
-                      [k * files_chunk_notes, (k + 1) * files_chunk_notes)
+    manifest.json           sizes, the parts of each array, the modes
+    text-<part>.bin         the exact pitches of all the files, a separator (255) after
+                            each file, 1 byte per note: to check a key
+    docs-<part>.bin         16 bytes per file id, and one more at the end:
+                            u32 start in the text, u32 family, u64 offset of the record
+                            (the record ends where the next one starts)
+    records-<part>.bin      one stream of records, one per file, in id order (see
+                            record()), cut in parts of exactly part_bytes
+    <mode>/root.bin         the root node of the tree of the mode
+    <mode>/L<k>-<part>.bin  the nodes of level k; level 0 holds the leaves
 
-A part is at most `part_bytes` and MAX_PART long and a node is never split
-between two parts, so that hosts with a file size limit can serve the index.
-The default is parts of MAX_PART (4 GiB: the offsets in a node are 32-bit),
-so 1 part per level for a shard: on S3, a range GET is about 32 ms in a
-region of an object that was read a short time before, and about 72 ms
-elsewhere (bench/README.md), so all searches should read few objects.
+File ids are in rank order (collect/build.py), so the results of a search
+are the smallest file ids of a range of the suffix array.
 
-Leaf: `leaf` consecutive ranks of the suffix array.
+Leaf: `leaf` consecutive ranks of the suffix array of the mode.
 
     u32 n
     u32 pos[n]    start of the suffix in the text
-    u8  c[n]      notes that the key has in common with the key before it (0 for the first key of the leaf)
-    u8  len[n]    notes stored after them
+    u24 id[n]     file of the suffix
+    u8  c[n]      values that the key has in common with the key before it (0 for the first key of the leaf)
+    u8  len[n]    values stored after them
     u8  dup[n]
-    u8  notes[sum(len)]
+    u8  values[sum(len)]
 
-key[r] is the first d[r] notes of the suffix at rank r, with
+key[r] is the first d[r] values of the suffix at rank r, with
 d[r] = 1 + max(LCP(r - 1, r), LCP(r, r + 1)), at least key_min, at most CAP
-and the length of the suffix. So a query of m <= CAP notes compares
+and the length of the suffix. So a query of m <= CAP values compares
 completely with every key except at most one in the whole array: a key that
-is a proper prefix of the query (its suffix has no neighbour that shares d[r]
-notes with it). The reader reads the text of that suffix (1 range request).
+is a proper prefix of the query. The reader then reads the text of that
+suffix (1 range request) and computes the values of the mode from it.
 
 dup[r] = min(CAP, LCP(r, r')) where r' is the next rank of a suffix of the
 same file (0 if there is none). In the range [lo, hi) of the suffixes that
-start with a query of m notes, the ranks of one file follow each other with
-an LCP of at least m, so
+start with a query of m values,
 
     files = (hi - lo) - #{r in [lo, hi) : dup[r] >= m}
 
@@ -48,69 +49,40 @@ Internal node: up to `fanout` children of the level below.
     u32 first     index of the first child in its level
     u32 pos[n]    position of the first suffix of each child (to check its key)
     u32 part[n], off[n], size[n]   where each child is
-    u8  c[n], len[n], notes[...]   the key of the first suffix of each child, front coded
+    u8  c[n], len[n], values[...]  the key of the first suffix of each child, front coded
+    then for each child, in varints: the number of ids, the k smallest distinct file
+    ids of the child (the first, then the differences), the number h of non-zero
+    counts, and the counts #{r in the child : dup[r] >= m} for m = 1..h
 
-The root is an internal node over the top level, in root.bin.
+A search that goes down the tree to the 2 leaves at the ends of its range
+reads, in the nodes on the way, the summaries of all the children between
+them: so it has the number of files and the k first files with no other read.
+The summaries are the ones of whatthemidi/summary.py, which the server uses.
 """
 
 import json
 import resource
+import struct
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 
+from .index import MODES, SEP
+from .midi import is_title
+from .summary import CAP, K, block_first, block_hist, dup_array, group_first, group_hist, padded_text, rank_ids, words
+from .summary import capped_lcp  # noqa: F401  (tests)
+
 FORMAT = "what-the-midi-static"
-VERSION = 1
-CAP = 64  # = index.MAX_QUERY_NOTES: longest query and longest key
-CHUNK = 1 << 24  # pairs compared at a time
-GROUP = 1 << 27  # notes of the files whose dup pairs are sorted at a time
+VERSION = 2
 MAX_PART = 1 << 32  # bytes of a part, at most: the offsets in a node are 32-bit
-
-
-def padded_text(n: int) -> np.ndarray:
-    """A buffer for a text of n notes, with CAP + 8 zeros after it for words()."""
-    return np.zeros(n + CAP + 8, dtype=np.uint8)
-
-
-def words(buf: np.ndarray, n: int) -> np.ndarray:
-    """W[p] = buf[p : p + 8] as a big-endian u64, for p < n + CAP, where buf
-    comes from padded_text(n). An unaligned view of buf with no copy: an
-    array would add 8 bytes per note, for gathers 3 times faster."""
-    assert len(buf) >= n + CAP + 8 and not buf[n:].any()
-    return np.ndarray((n + CAP,), dtype=">u8", buffer=buf, strides=(1,))
-
-
-def capped_lcp(w: np.ndarray, n: int, a: np.ndarray, b: np.ndarray, cap: int = CAP) -> np.ndarray:
-    """min(cap, LCP of the suffixes that start at a and b), element by element."""
-    out = np.empty(len(a), dtype=np.uint8)
-    for s in range(0, len(a), CHUNK):
-        aa = np.asarray(a[s : s + CHUNK], dtype=np.int64)
-        bb = np.asarray(b[s : s + CHUNK], dtype=np.int64)
-        res = np.full(len(aa), cap, dtype=np.int64)
-        idx = np.arange(len(aa))
-        x_a, x_b = aa, bb
-        for t in range(0, cap, 8):
-            x = w[x_a + t] ^ w[x_b + t]
-            hit = x != 0
-            xh = x[hit]
-            zero_bytes = np.zeros(len(xh), dtype=np.int64)  # leading zero bytes of xh
-            for k in range(1, 8):
-                zero_bytes += xh < np.uint64(1 << (8 * k))
-            res[idx[hit]] = np.minimum(cap, t + zero_bytes)
-            keep = ~hit
-            idx, x_a, x_b = idx[keep], x_a[keep], x_b[keep]
-            if not len(idx):
-                break
-        # the zeros after the end are not notes
-        res = np.minimum(res, n - np.maximum(aa, bb))
-        out[s : s + CHUNK] = res
-    return out
+DEFAULT_PART = 256 << 20  # a CDN caches objects of up to 512 MB (Cloudflare)
+DOC_BYTES = 16
 
 
 class PartWriter:
-    """Writes nodes one after the other in files of at most part_bytes."""
+    """Writes blobs one after the other in files of at most part_bytes."""
 
     def __init__(self, out: Path, name: str, part_bytes: int):
         self.out, self.name, self.part_bytes = out, name, part_bytes
@@ -130,6 +102,7 @@ class PartWriter:
         if self.file:
             self.file.close()
         self.parts.append(f"{self.name}-{len(self.parts):05d}.bin")
+        (self.out / self.parts[-1]).parent.mkdir(parents=True, exist_ok=True)
         self.file = open(self.out / self.parts[-1], "wb")
         self.size = 0
 
@@ -139,13 +112,52 @@ class PartWriter:
         return self.parts
 
 
-def write_array(out: Path, name: str, data: np.ndarray, part_bytes: int) -> list[str]:
+def write_array(out: Path, name: str, data: np.ndarray, part_bytes: int, unit: int = 1) -> list[str]:
+    """data in parts of part_bytes (a multiple of unit bytes)."""
+    raw = np.ascontiguousarray(data).view(np.uint8).ravel()
+    step = part_bytes // unit * unit
     parts = []
-    for k, s in enumerate(range(0, max(1, len(data)), part_bytes)):
+    for k, s in enumerate(range(0, max(1, len(raw)), step)):
         parts.append(f"{name}-{k:05d}.bin")
         with open(out / parts[-1], "wb") as f:
-            f.write(memoryview(np.ascontiguousarray(data[s : s + part_bytes])))
+            f.write(memoryview(raw[s : s + step]))
     return parts
+
+
+def varints(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """LEB128 of each value (< 2**35): (the bytes, the number of bytes of each value)."""
+    v = np.asarray(values, dtype=np.uint64)
+    nbytes = np.ones(len(v), dtype=np.int64)
+    for k in range(1, 5):
+        nbytes += v >= np.uint64(1 << (7 * k))
+    start = np.cumsum(nbytes) - nbytes
+    out = np.empty(int(nbytes.sum()), dtype=np.uint8)
+    for k in range(5):
+        has = nbytes > k
+        byte = (v[has] >> np.uint64(7 * k)) & np.uint64(0x7F)
+        more = (nbytes[has] > k + 1).astype(np.uint64) << np.uint64(7)
+        out[start[has] + k] = (byte | more).astype(np.uint8)
+    return out, nbytes
+
+
+def summaries(first: np.ndarray, hist: np.ndarray) -> list[bytes]:
+    """The summary of each child (a row of first and of hist), in varints."""
+    n, k = first.shape
+    count = (first >= 0).sum(axis=1)
+    ids = np.where(first >= 0, first, 0).astype(np.int64)
+    deltas = ids.copy()
+    deltas[:, 1:] -= ids[:, :-1]
+    h = (hist > 0).sum(axis=1)  # hist is not increasing in m
+    rows = np.concatenate([count[:, None], deltas, h[:, None], hist.astype(np.int64)], axis=1)
+    cols = np.arange(rows.shape[1])
+    valid = (cols[None, :] == 0) | ((cols[None, :] >= 1) & (cols[None, :] <= count[:, None])) \
+        | (cols[None, :] == k + 1) | ((cols[None, :] >= k + 2) & (cols[None, :] < k + 2 + h[:, None]))
+    data, nbytes = varints(rows[valid])
+    per_row = np.zeros(n, dtype=np.int64)
+    np.add.at(per_row, np.nonzero(valid)[0], nbytes)
+    ends = np.cumsum(per_row)
+    raw = data.tobytes()
+    return [raw[e - s : e] for s, e in zip(per_row.tolist(), ends.tolist())]
 
 
 def front_coded(keys: list[bytes]) -> tuple[np.ndarray, np.ndarray, bytes]:
@@ -160,38 +172,19 @@ def front_coded(keys: list[bytes]) -> tuple[np.ndarray, np.ndarray, bytes]:
     return c, lens, b"".join(k[ci:] for k, ci in zip(keys, c.tolist()))
 
 
-def internal_node(first: int, children: list[tuple], text: np.ndarray, sa, d) -> bytes:
-    """children: (part, offset, size, first rank) of each child."""
+def internal_node(first: int, children: list[tuple], text: np.ndarray, sa, d, sums: list[bytes]) -> bytes:
+    """children: (part, offset, size, first rank) of each child; sums: their summaries."""
     ranks = [ch[3] for ch in children]
     pos = np.asarray(sa[ranks], dtype=np.int64)
     keys = [text[p : p + int(d[r])].tobytes() for p, r in zip(pos.tolist(), ranks)]
-    c, lens, notes = front_coded(keys)
+    c, lens, values = front_coded(keys)
     loc = np.array([ch[:3] for ch in children], dtype=np.uint32).T
     return b"".join([
         np.array([len(children), first], dtype="<u4").tobytes(),
         pos.astype("<u4").tobytes(),
         loc.astype("<u4").tobytes(),
-        c.tobytes(), lens.tobytes(), notes,
+        c.tobytes(), lens.tobytes(), values, *sums,
     ])
-
-
-def write_files(out, doc_starts, names, titles=None, chunk_notes=1 << 19):
-    """files-<k>.json: the start in the text, the name and the title of the
-    files that have notes in positions [k * chunk_notes, (k + 1) *
-    chunk_notes). The reader finds the chunk of a position with no table, so
-    the manifest stays small for millions of files."""
-    out = Path(out)
-    manifest = json.loads((out / "manifest.json").read_text())
-    n = int(doc_starts[-1])
-    for k, a in enumerate(range(0, n, chunk_notes)):
-        s = int(np.searchsorted(doc_starts, a, side="right")) - 1
-        e = int(np.searchsorted(doc_starts, min(n, a + chunk_notes), side="left"))
-        body = {"first": s, "starts": np.asarray(doc_starts[s : e + 1]).tolist(), "names": list(names[s:e])}
-        if titles is not None:
-            body["titles"] = list(titles[s:e])
-        (out / f"files-{k:05d}.json").write_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
-    manifest["files_chunk_notes"] = chunk_notes
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
 
 
 def part_dirs(src) -> list[Path]:
@@ -199,13 +192,12 @@ def part_dirs(src) -> list[Path]:
     return sorted(Path(src).glob("part-*"))
 
 
-def load_source(src, mode="exact"):
-    """(buf, sa, doc_starts) of src: an index part, the shard of
-    bench/fts5.py, or an index with several parts. buf is the text in a
-    buffer of padded_text(). The parts go one after the other in one text,
-    and pydivsufsort builds its suffix array again (about 2 min for 1.74 G
-    notes): one static index for the whole collection, so a search reads
-    one tree."""
+def load_source(src, mode="exact", sa=True):
+    """(buf, sa, doc_starts) of src: an index part or an index with several
+    parts. buf is the text of the mode in a buffer of padded_text(). The
+    parts go one after the other in one text, and pydivsufsort builds its
+    suffix array again (about 2 min for 1.74 G notes): one static index for
+    the whole collection, so a search reads one tree."""
     src = Path(src)
     dirs = part_dirs(src) or [src]
     texts = [np.load(d / f"text_{mode}.npy", mmap_mode="r") for d in dirs]
@@ -215,53 +207,230 @@ def load_source(src, mode="exact"):
     buf = padded_text(n)
     for t, o in zip(texts, offsets):
         buf[o : o + len(t)] = t
+    doc_starts = np.concatenate([s[:-1] + o for s, o in zip(starts, offsets)] + [[n]]).astype(np.int64)
+    if not sa:
+        return buf, None, doc_starts
     if len(dirs) == 1:
-        return buf, np.load(src / f"sa_{mode}.npy"), starts[0]
+        return buf, np.load(src / f"sa_{mode}.npy"), doc_starts
     if n >= 2**31 - 1:
         raise ValueError("more than 2**31 notes: too many for one suffix array of 32-bit integers")
     from pydivsufsort import divsufsort
 
-    doc_starts = np.concatenate([s[:-1] + o for s, o in zip(starts, offsets)] + [[n]]).astype(np.int64)
     return buf, divsufsort(buf[:n]).astype(np.int32, copy=False), doc_starts
 
 
-def load_names(src, names_from=None):
-    """(names, titles) of the files of src, from names.json and titles.json
-    in names_from (default: src). For the shard of bench/fts5.py, names_from
-    is the index part it comes from, and docs.npy gives the file numbers.
-    For an index with several parts: the files of all the parts."""
-    src = Path(src)
-    if not names_from and part_dirs(src):
-        names, titles = [], []
-        for d in part_dirs(src):
-            n, t = load_names(d)
-            if n is None:
-                return None, None
-            names += n
-            titles = None if titles is None or t is None else titles + t
-        return names, titles
-    origin = Path(names_from) if names_from else src
-    if not (origin / "names.json").exists():
-        return None, None
-    names = json.loads((origin / "names.json").read_text())
-    titles = json.loads((origin / "titles.json").read_text()) if (origin / "titles.json").exists() else None
-    if names_from and (src / "docs.npy").exists():
-        docs = np.load(src / "docs.npy").tolist()
-        names = [names[d] for d in docs]
-        titles = titles and [titles[d] for d in docs]
-    return names, titles
+def record(name, title, source, copies, versions, ppq, pitches, tick_bytes, tempo_ticks, tempo_mspq) -> bytes:
+    """One file: everything the web app shows. Little-endian:
 
-
-def build(src, out, mode="exact", leaf=4096, fanout=256, root_max=None, key_min=0,
-          part_bytes=MAX_PART, names=None, titles=None, files_chunk_notes=1 << 19, progress=True):
-    """Writes the static index of one mode of the index in src to out.
-
-    src holds text_<mode>.npy, sa_<mode>.npy and doc_starts.npy (an index
-    part, or the shard of bench/fts5.py), or is an index with several parts
-    (see load_source). The root holds at most root_max
-    children (default: fanout); levels are added until it does. names and
-    titles (one per file) go in files-<k>.json.
+        u32 ppq, u32 copies, u32 versions, u16 source (index in manifest sources, 65535: none)
+        u16 n, name (UTF-8);  u16 n, title (UTF-8; 65535: no title)
+        u16 t, u32 tempo_ticks[t], u32 tempo_mspq[t]
+        u32 notes, u8 pitches[notes], varint tick differences[notes] (the first from 0)
     """
+    name_b = name.encode()[:65535]
+    title_b = title.encode()[:65534] if title else None
+    return b"".join([
+        struct.pack("<IIIH", ppq, copies, versions, source),
+        struct.pack("<H", len(name_b)), name_b,
+        struct.pack("<H", 65535 if title_b is None else len(title_b)), title_b or b"",
+        struct.pack("<H", len(tempo_ticks)), np.asarray(tempo_ticks, "<u4").tobytes(), np.asarray(tempo_mspq, "<u4").tobytes(),
+        struct.pack("<I", len(pitches)), np.asarray(pitches, np.uint8).tobytes(), tick_bytes,
+    ])
+
+
+class StreamWriter:
+    """One stream of bytes in files of exactly part_bytes (the last one shorter):
+    a blob can go on in the next file, and the reader joins the 2 range GETs."""
+
+    def __init__(self, out: Path, name: str, part_bytes: int):
+        self.out, self.name, self.part_bytes = out, name, part_bytes
+        self.parts: list[str] = []
+        self.file, self.size, self.total = None, 0, 0
+
+    def write(self, data: bytes) -> int:
+        """Writes data; returns its offset in the stream."""
+        offset = self.total
+        view = memoryview(data)
+        while len(view):
+            if self.file is None or self.size == self.part_bytes:
+                if self.file:
+                    self.file.close()
+                self.parts.append(f"{self.name}-{len(self.parts):05d}.bin")
+                self.file = open(self.out / self.parts[-1], "wb")
+                self.size = 0
+            n = min(len(view), self.part_bytes - self.size)
+            self.file.write(view[:n])
+            self.size += n
+            view = view[n:]
+        self.total += len(data)
+        return offset
+
+    def close(self) -> list[str]:
+        if self.file:
+            self.file.close()
+        return self.parts
+
+
+def tick_varints(ticks, doc_starts, i0, i1):
+    """(bytes, end of each file in them) of the tick differences of files [i0, i1)."""
+    a, b = int(doc_starts[i0]), int(doc_starts[i1])
+    t = np.asarray(ticks[a:b], dtype=np.int64)
+    local = np.asarray(doc_starts[i0 : i1 + 1], dtype=np.int64) - a
+    diff = np.diff(t, prepend=0)
+    diff[local[:-1]] = t[local[:-1]]  # the first note of a file: from 0
+    is_note = np.ones(b - a, dtype=bool)
+    is_note[local[1:] - 1] = False  # the separator after each file
+    data, nbytes = varints(np.maximum(diff, 0)[is_note])
+    notes_end = np.r_[0, np.cumsum(local[1:] - local[:-1] - 1)]
+    return data.tobytes(), np.r_[0, np.cumsum(nbytes)][notes_end]  # file i: bytes [ends[i], ends[i + 1])
+
+
+def iter_records(src, sources: list, log=print, chunk=1 << 16):
+    """(file id, start in the text, family, record) of all the files of src
+    (an index, one part or several), in id order. sources: filled with the
+    names of the collections (the record holds an index in it)."""
+    dirs = part_dirs(src) or [Path(src)]
+    text_offset, first_id = 0, 0
+    for d in dirs:
+        names = json.loads((d / "names.json").read_text())
+        titles = json.loads((d / "titles.json").read_text()) if (d / "titles.json").exists() else [None] * len(names)
+        part_sources = json.loads((d / "sources.json").read_text()) if (d / "sources.json").exists() else []
+        doc_sources = np.load(d / "doc_sources.npy") if (d / "doc_sources.npy").exists() else None
+        copies = np.load(d / "doc_copies.npy") if (d / "doc_copies.npy").exists() else np.ones(len(names), np.uint32)
+        versions = np.load(d / "doc_versions.npy") if (d / "doc_versions.npy").exists() else np.ones(len(names), np.uint32)
+        family = np.load(d / "doc_family.npy") if (d / "doc_family.npy").exists() else np.arange(len(names)) + first_id
+        ppq = np.load(d / "ppq.npy")
+        doc_starts = np.load(d / "doc_starts.npy")
+        text = np.load(d / "text_exact.npy", mmap_mode="r")
+        ticks = np.load(d / "ticks.npy", mmap_mode="r")
+        t_starts, t_ticks, t_mspq = np.load(d / "tempo_starts.npy"), np.load(d / "tempo_ticks.npy"), np.load(d / "tempo_mspq.npy")
+        source_ids = []
+        for s in part_sources:
+            if s not in sources:
+                sources.append(s)
+            source_ids.append(sources.index(s))
+        for i0 in range(0, len(names), chunk):
+            i1 = min(len(names), i0 + chunk)
+            raw, ends = tick_varints(ticks, doc_starts, i0, i1)
+            for i in range(i0, i1):
+                a, b = int(doc_starts[i]), int(doc_starts[i + 1]) - 1
+                src_id = source_ids[doc_sources[i]] if doc_sources is not None else 65535
+                title = titles[i] if titles[i] and is_title(titles[i]) else None
+                data = record(names[i], title, src_id, int(copies[i]), int(versions[i]), int(ppq[i]),
+                              text[a:b], raw[ends[i - i0] : ends[i - i0 + 1]],
+                              t_ticks[t_starts[i] : t_starts[i + 1]], t_mspq[t_starts[i] : t_starts[i + 1]])
+                yield first_id + i, text_offset + a, int(family[i]), data
+        text_offset += len(text)
+        first_id += len(names)
+        log(f"  records of {d.name}: {len(names):,} files", flush=True)
+
+
+def write_files(src, out: Path, part_bytes: int, log=print) -> dict:
+    """docs and records of all the files of src."""
+    sources, docs = [], []
+    writer = StreamWriter(out, "records", part_bytes)
+    for _, start, family, data in iter_records(src, sources, log):
+        docs.append((start, family, writer.write(data)))
+    record_parts = writer.close()
+    n = int(load_source(src, "exact", sa=False)[2][-1])
+    table = np.zeros(len(docs) + 1, dtype=[("start", "<u4"), ("family", "<u4"), ("record", "<u8")])
+    table[:-1] = docs
+    table[-1] = (n, 0, writer.total)  # the end of the last record
+    return {
+        "files": len(docs),
+        "sources": sources,
+        "docs": {"bytes": DOC_BYTES, "part_bytes": part_bytes // DOC_BYTES * DOC_BYTES,
+                 "parts": write_array(out, "docs", table, part_bytes, DOC_BYTES)},
+        "records": {"part_bytes": part_bytes, "parts": record_parts},
+    }
+
+
+def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_bytes, k, log, step) -> dict:
+    """The tree of one mode in out/<mode>/."""
+    buf, sa, doc_starts = load_source(src, mode)
+    n = len(sa)
+    if n >= 2**32:
+        raise ValueError("more than 2**32 notes: split the index in parts")
+    text, w = buf[:n], words(buf, n)
+    step(f"{mode}: load")
+
+    # lcp[r] = min(CAP, LCP(r - 1, r)), lcp[0] = lcp[n] = 0
+    lcp = np.zeros(n + 1, dtype=np.uint8)
+    lcp[1:n] = capped_lcp(w, n, sa[:-1], sa[1:])
+    d = np.maximum(lcp[:n], lcp[1:])
+    d += 1
+    np.clip(d, key_min, CAP, out=d)
+    end = np.flatnonzero(sa >= n - CAP)  # suffixes of fewer than CAP values
+    d[end] = np.minimum(d[end], n - sa[end].astype(np.int64)).astype(np.uint8)
+    del end
+    step(f"{mode}: keys")
+
+    dup = dup_array(w, n, sa, doc_starts)
+    del w
+    ids = rank_ids(sa, doc_starts)
+    if len(doc_starts) - 1 >= 1 << 24:
+        raise ValueError("more than 2**24 files: the leaves store 24-bit file ids")
+    step(f"{mode}: dup and ids")
+
+    # leaves
+    c = lcp[:n]
+    del lcp
+    c[::leaf] = 0
+    assert (c <= d).all()
+    lens = d - c
+    writer = PartWriter(out, f"{mode}/L0", part_bytes)
+    nodes = []  # (part, offset, size, first rank) of each node of the current level
+    group = leaf * max(1, (1 << 22) // leaf)
+    for g in range(0, n, group):
+        e = min(n, g + group)
+        ln = lens[g:e].astype(np.int64)
+        begin = np.cumsum(ln) - ln
+        idx = np.repeat(sa[g:e].astype(np.int64) + c[g:e] - begin, ln) + np.arange(int(ln.sum()))
+        values = text[idx]
+        ends = np.r_[begin, ln.sum()]
+        id3 = ids[g:e].astype("<u4").view(np.uint8).reshape(-1, 4)[:, :3]
+        for s in range(g, e, leaf):
+            t = min(e, s + leaf)
+            data = b"".join([
+                np.array([t - s], dtype="<u4").tobytes(),
+                sa[s:t].astype("<u4").tobytes(),
+                id3[s - g : t - g].tobytes(),
+                c[s:t].tobytes(), lens[s:t].astype(np.uint8).tobytes(), dup[s:t].tobytes(),
+                values[ends[s - g] : ends[t - g]].tobytes(),
+            ])
+            nodes.append((*writer.write(data), s))
+    levels = [{"nodes": len(nodes), "parts": writer.close()}]
+    first, hist = block_first(ids, leaf, k), block_hist(dup, leaf)
+    del ids, dup
+    step(f"{mode}: leaves")
+
+    while True:
+        sums = summaries(first, hist)
+        if len(nodes) <= root_max:
+            break
+        writer = PartWriter(out, f"{mode}/L{len(levels)}", part_bytes)
+        upper = []
+        for s in range(0, len(nodes), fanout):
+            data = internal_node(s, nodes[s : s + fanout], text, sa, d, sums[s : s + fanout])
+            upper.append((*writer.write(data), nodes[s][3]))
+        levels.append({"nodes": len(upper), "parts": writer.close()})
+        nodes = upper
+        first, hist = group_first(first, fanout, k), group_hist(hist, fanout)
+    (out / mode).mkdir(parents=True, exist_ok=True)
+    (out / mode / "root.bin").write_bytes(internal_node(0, nodes, text, sa, d, sums))
+    step(f"{mode}: internal nodes")
+    return {"notes": n, "levels": levels, "root": f"{mode}/root.bin",
+            "key_values_per_rank": round(float(lens.mean()), 2)}
+
+
+def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0,
+          part_bytes=DEFAULT_PART, k=K, progress=True):
+    """Writes the static index of the modes of the index in src (one part
+    or several) to out. The text, docs and records are written with the
+    first mode; the manifest lists the modes built so far, so the modes of a
+    large collection can be built (and uploaded) one at a time. The root
+    holds at most root_max children (default: fanout); levels are added
+    until it does."""
     src, out = Path(src), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     root_max = root_max or fanout
@@ -278,123 +447,31 @@ def build(src, out, mode="exact", leaf=4096, fanout=256, root_max=None, key_min=
         step.t = now
 
     step.t = started
-
-    # Memory, for n notes: text n, sa 4n (32-bit), lcp (then c), d and dup
-    # n each, and the sort keys of one group of files: about 8n + 4.5 GB.
-    buf, sa, doc_starts = load_source(src, mode)
-    n = len(sa)
-    if n >= 2**32:
-        raise ValueError("more than 2**32 notes: split the index in parts")
-    text, w = buf[:n], words(buf, n)
-    step("load")
-
-    # lcp[r] = min(CAP, LCP(r - 1, r)), lcp[0] = lcp[n] = 0
-    lcp = np.zeros(n + 1, dtype=np.uint8)
-    lcp[1:n] = capped_lcp(w, n, sa[:-1], sa[1:])
-    d = np.maximum(lcp[:n], lcp[1:])
-    d += 1
-    np.clip(d, key_min, CAP, out=d)
-    end = np.flatnonzero(sa >= n - CAP)  # suffixes of fewer than CAP notes
-    d[end] = np.minimum(d[end], n - sa[end].astype(np.int64)).astype(np.uint8)
-    del end
-    step("keys")
-
-    # next rank of the same file, for the files of one group of about GROUP
-    # notes at a time: sort (file, rank) packed in one integer, 10 times
-    # faster than a stable argsort of the files
-    dup = np.zeros(n, dtype=np.uint8)
-    cuts = np.unique(doc_starts[np.searchsorted(doc_starts, np.minimum(np.arange(0, n + GROUP, GROUP), n))])
-    for p0, p1 in zip(cuts[:-1].tolist(), cuts[1:].tolist()):
-        ranks = np.concatenate([
-            s + np.flatnonzero((sa[s : s + CHUNK] >= p0) & (sa[s : s + CHUNK] < p1))
-            for s in range(0, n, CHUNK)
-        ])
-        key = np.searchsorted(doc_starts, sa[ranks], side="right")
-        key -= 1
-        key <<= 32
-        key |= ranks
-        del ranks
-        key.sort()
-        order = key & 0xFFFFFFFF
-        key >>= 32
-        same = key[1:] == key[:-1]
-        del key
-        first, after = order[:-1][same], order[1:][same]
-        del order, same
-        dup[first] = capped_lcp(w, n, sa[first], sa[after])
-        del first, after
-    del w
-    step("dup")
-
-    # leaves
-    c = lcp[:n]
-    del lcp
-    c[::leaf] = 0
-    assert (c <= d).all()
-    lens = d - c
-    writer = PartWriter(out, "L0", part_bytes)
-    nodes = []  # (part, offset, size, first rank) of each node of the current level
-    group = leaf * max(1, (1 << 22) // leaf)
-    for g in range(0, n, group):
-        e = min(n, g + group)
-        ln = lens[g:e].astype(np.int64)
-        begin = np.cumsum(ln) - ln
-        idx = np.repeat(sa[g:e].astype(np.int64) + c[g:e] - begin, ln) + np.arange(int(ln.sum()))
-        notes = text[idx]
-        ends = np.r_[begin, ln.sum()]
-        for s in range(g, e, leaf):
-            t = min(e, s + leaf)
-            k = t - s
-            data = b"".join([
-                np.array([k], dtype="<u4").tobytes(),
-                sa[s:t].astype("<u4").tobytes(),
-                c[s:t].tobytes(), lens[s:t].astype(np.uint8).tobytes(), dup[s:t].tobytes(),
-                notes[ends[s - g] : ends[t - g]].tobytes(),
-            ])
-            nodes.append((*writer.write(data), s))
-    levels = [{"nodes": len(nodes), "parts": writer.close()}]
-    step("leaves")
-
-    while len(nodes) > root_max:
-        writer = PartWriter(out, f"L{len(levels)}", part_bytes)
-        upper = []
-        for s in range(0, len(nodes), fanout):
-            data = internal_node(s, nodes[s : s + fanout], text, sa, d)
-            upper.append((*writer.write(data), nodes[s][3]))
-        levels.append({"nodes": len(upper), "parts": writer.close()})
-        nodes = upper
-    (out / "root.bin").write_bytes(internal_node(0, nodes, text, sa, d))
-    step("internal nodes")
-
-    manifest = {
-        "format": FORMAT,
-        "version": VERSION,
-        "mode": mode,
-        "cap": CAP,
-        "notes": n,
-        "files": len(doc_starts) - 1,
-        "leaf": leaf,
-        "fanout": fanout,
-        "key_min": key_min,
-        "levels": levels,
-        "text": {"part_bytes": part_bytes, "parts": write_array(out, "text", text, part_bytes)},
-        "dup": {"part_bytes": part_bytes, "parts": write_array(out, "dup", dup, part_bytes)},
-    }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
-    step("text and dup")
-
-    if names is not None:
-        write_files(out, doc_starts, names, titles, files_chunk_notes)
-
-    sizes = {f.name: f.stat().st_size for f in out.iterdir()}
+    path = out / "manifest.json"
+    manifest = json.loads(path.read_text()) if path.exists() else None
+    if manifest is None or manifest.get("version") != VERSION:
+        buf, _, doc_starts = load_source(src, "exact", sa=False)
+        n = int(doc_starts[-1])
+        files = write_files(src, out, part_bytes, log)
+        manifest = {
+            "format": FORMAT, "version": VERSION, "cap": CAP, "k": k, "leaf": leaf, "fanout": fanout,
+            "key_min": key_min, "notes": n, "files": files["files"], "sources": files["sources"],
+            "text": {"part_bytes": part_bytes, "parts": write_array(out, "text", buf[:n], part_bytes)},
+            "docs": files["docs"], "records": files["records"], "modes": {},
+        }
+        del buf
+        step("text, docs and records")
+    for mode in modes:
+        manifest["modes"][mode] = build_mode(src, out, mode, leaf, fanout, root_max, key_min,
+                                             part_bytes, k, log, step)
+        path.write_text(json.dumps(manifest, indent=1))
+    sizes = {str(f.relative_to(out)): f.stat().st_size for f in out.rglob("*") if f.is_file()}
     stats = {
-        "notes": n,
-        "levels": len(levels),
-        "root_bytes": sizes["root.bin"],
-        "leaf_bytes": sum(v for k, v in sizes.items() if k.startswith("L0-")),
-        "internal_bytes": sum(v for k, v in sizes.items() if k.startswith("L") and not k.startswith("L0-")),
+        "notes": manifest["notes"],
+        "files": manifest["files"],
         "total_bytes": sum(sizes.values()),
-        "key_notes_per_rank": round(float(lens.mean()), 2),
+        "bytes": {key: sum(v for name, v in sizes.items() if name.startswith(key))
+                  for key in ["text", "docs", "records", *manifest["modes"]]},
         "seconds": round(time.time() - started, 1),
         "peak_ram_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024),
         "steps": times,

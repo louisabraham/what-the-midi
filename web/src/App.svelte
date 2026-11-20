@@ -1,6 +1,7 @@
 <script>
-  import * as api from './lib/api.js';
-  import { midiToName } from './lib/notes.js';
+  import { BACKENDS } from './lib/search/backends/index.js';
+  import { search } from './lib/search/core.js';
+  import { midiToName, parseQuery } from './lib/notes.js';
   import Piano from './lib/Piano.svelte';
   import { playNotes } from './lib/player.js';
   import Result from './lib/Result.svelte';
@@ -9,9 +10,12 @@
   const EXAMPLES = [
     { label: 'Für Elise', q: 'E5 D#5 E5 D#5 E5 B4 D5 C5 A4', transpose: false },
     { label: 'Ode to Joy (any key)', q: 'E4 E4 F4 G4 G4 F4 E4 D4', transpose: true },
+    { label: 'Happy Birthday (any key)', q: 'G4 G4 A4 G4 C5 B4 G4 G4 A4 G4 D5 C5', transpose: true },
   ];
 
   const url = new URLSearchParams(location.search);
+  const remembered = (() => { try { return localStorage.getItem('backend'); } catch { return null; } })();
+  let backendId = $state([url.get('backend'), remembered, 'server'].find((b) => BACKENDS.some((x) => x.id === b)));
   let query = $state(url.get('q') ?? '');
   let octave = $state(url.get('octave') === '1');
   let transpose = $state(url.get('transpose') === '1');
@@ -21,39 +25,74 @@
   let error = $state(null);
   let loading = $state(false);
   let info = $state(null);
+  let opened = $state(null); // {backend, ms} or {error}
   let requestId = 0;
 
-  api.stats().then((s) => (info = s)).catch(() => {});
+  // one backend object per id, opened at the first use
+  const backends = new Map();
+  function backendOf(id) {
+    if (!backends.has(id)) {
+      const t = performance.now();
+      const p = BACKENDS.find((b) => b.id === id).load().then(async (b) => {
+        const i = await b.info();
+        if (id === backendId) {
+          info = i;
+          opened = { ms: performance.now() - t };
+        }
+        return b;
+      });
+      p.catch((e) => {
+        backends.delete(id);
+        if (id === backendId) opened = { error: e.message };
+      });
+      backends.set(id, p);
+    }
+    return backends.get(id);
+  }
 
-  async function run(q, octave, transpose) {
+  $effect(() => {
+    const id = backendId;
+    try { localStorage.setItem('backend', id); } catch { /* private window */ }
+    info = opened = null;
+    backendOf(id).then((b) => b.info()).then((i) => { if (id === backendId) info = i; }, () => {});
+  });
+
+  async function run(q, octave, transpose, id) {
     const params = new URLSearchParams();
     if (q.trim()) params.set('q', q.trim());
     if (octave) params.set('octave', '1');
     if (transpose) params.set('transpose', '1');
+    if (url.has('backend') || id !== 'server') params.set('backend', id);
+    for (const k of ['static', 'sqlite', 'db']) if (url.has(k)) params.set(k, url.get(k));
     history.replaceState(null, '', params.size ? `?${params}` : location.pathname);
 
-    const id = ++requestId;
+    const rid = ++requestId;
     if (!q.trim()) {
       data = error = null;
       return;
     }
     loading = true;
     try {
-      const result = await api.search({ q, octave, transpose });
-      if (id !== requestId) return;
+      const notes = parseQuery(q);
+      const backend = await backendOf(id);
+      const before = { ...backend.stats };
+      const result = await search(backend, { notes, octave, transpose });
+      if (rid !== requestId) return;
+      result.requests = (backend.stats.requests ?? 0) - (before.requests ?? 0);
+      result.bytes = (backend.stats.bytes ?? 0) - (before.bytes ?? 0);
       data = result;
       error = null;
     } catch (e) {
-      if (id !== requestId) return;
+      if (rid !== requestId) return;
       error = e;
     } finally {
-      if (id === requestId) loading = false;
+      if (rid === requestId) loading = false;
     }
   }
 
   // search 250 ms after the last change
   $effect(() => {
-    const args = [query, octave, transpose];
+    const args = [query, octave, transpose, backendId];
     const timer = setTimeout(() => run(...args), 250);
     return () => clearTimeout(timer);
   });
@@ -74,6 +113,7 @@
 
   let queryNotes = $derived(data?.query.map((n) => ({ p: n.midi, tick: 0 })) ?? []);
   const fmt = (n) => n.toLocaleString('en');
+  const size = (b) => (b < 1e6 ? `${Math.round(b / 1e3)} KB` : `${(b / 1e6).toFixed(1)} MB`);
 </script>
 
 <main>
@@ -83,6 +123,15 @@
       Search a melody in
       {#if info}{fmt(info.files)} MIDI files ({fmt(info.notes)} notes){:else}a MIDI collection{/if}.
     </p>
+    <fieldset class="backends">
+      <legend>Search on</legend>
+      {#each BACKENDS as b (b.id)}
+        <label title={b.about}><input type="radio" name="backend" value={b.id} bind:group={backendId} /> {b.label}</label>
+      {/each}
+      <span class="status" class:error={opened?.error}>
+        {#if opened?.error}cannot open: {opened.error}{:else if opened}opened in {Math.round(opened.ms)} ms{:else}opening…{/if}
+      </span>
+    </fieldset>
   </header>
 
   <section class="search">
@@ -129,11 +178,10 @@
   {#if data && !error}
     <section class="results" aria-busy={loading}>
       <p class="summary">
-        {#if data.total}
-          {fmt(data.total)} {data.total === 1 ? 'match' : 'matches'} in
+        {#if data.files_total}
           {fmt(data.files_total)}{data.files_exact ? '' : '+'} {data.files_total === 1 ? 'file' : 'files'}
-          · {data.elapsed_ms} ms
-          {#if data.files_total > data.results.length}· first {data.results.length} files{/if}
+          · {Math.round(data.elapsed_ms)} ms {#if data.requests}· {data.requests} {data.requests === 1 ? 'request' : 'requests'}, {size(data.bytes)}{/if}
+          {#if data.files_total > data.results.length}· the {data.results.length} most copied{/if}
           {#if data.files_approximate}· {fmt(data.files_approximate)} approximate{/if}
         {:else if data.files_approximate}
           No exact match · {fmt(data.files_approximate)} approximate {data.files_approximate === 1 ? 'match' : 'matches'}
@@ -258,5 +306,24 @@
   .summary {
     margin: 0;
     color: var(--muted);
+  }
+  .backends {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    align-items: center;
+    border: none;
+    margin: 10px 0 0;
+    padding: 0;
+  }
+  .backends legend {
+    float: left;
+    margin-right: 4px;
+    padding: 0;
+    color: var(--muted);
+  }
+  .backends .status {
+    color: var(--muted);
+    font-size: 0.85rem;
   }
 </style>

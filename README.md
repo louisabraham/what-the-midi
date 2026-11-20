@@ -22,6 +22,7 @@ uv run what-the-midi index path/to/midi/files data/db
 uv run collect/run.py all
 uv run collect/run.py build data/db
 
+uv run what-the-midi summarize data/db      # the arrays of the search primitives (1 min per 100 M notes)
 uv run what-the-midi serve data/db          # http://127.0.0.1:8765
 uv run what-the-midi search data/db "E5 D#5 E5 D#5 E5 B4 D5 C5 A4"
 uv run what-the-midi search data/db "E E F G G F E D" --transpose
@@ -30,27 +31,55 @@ uv run what-the-midi search data/db "E E F G G F E D" --transpose
 [`collect/`](collect/README.md) downloads 9 public collections (the 130k
 files of https://redd.it/3ajwe4, Lakh MIDI, Los Angeles MIDI, GigaMIDI…),
 removes the files with the same bytes or the same melody, groups the
-almost identical melodies, and builds the index.
+almost identical melodies, and builds the index (`--limit 100000`: the
+100,000 first files only, for development).
 
 Frontend development: run `serve` on port 8765, then `npm run dev` in
 `web/`. Vite sends `/api` requests to the server.
 
-### With no server: a static index on S3
+### One page, 3 backends
+
+The page has a switch, "Search on": the same search, the same results,
+from 3 backends. The search runs in the page (`web/src/lib/search/`); a
+backend gives only 4 primitives: the number of files and the first files
+that contain a pattern, all the files of a rare pattern, the family of a
+file, and the record of a file (name, metadata, notes, ticks, tempo).
+
+| Backend | Where the data is | Build |
+| --- | --- | --- |
+| Server | `what-the-midi serve`: suffix arrays in memory | `index` or `collect/run.py build`, then `summarize` |
+| Static index | a bucket or a CDN, read with range GETs, no server | `what-the-midi static data/db data/static` |
+| SQLite | a bucket, read by the reduck-sqlite reader (SQLite in WebAssembly), no server | `what-the-midi sqlite data/db data/sqlite --name <name>`, then `sqlite-convert` |
 
 ```sh
-uv run what-the-midi static data/db data/static     # exact mode; 8 min and 26 GB of RAM for 1.74 G notes
-aws s3 sync data/static s3://<bucket>/<prefix>       # or any host with range requests and CORS
-# open web/static.html?index=https://<bucket>.s3.<region>.amazonaws.com/<prefix>
-uv run what-the-midi serve-static data/static        # or a local copy, on port 8766
+uv run what-the-midi static data/db data/static       # 4 modes; --modes exact to build one at a time
+uv run what-the-midi serve-static data/static         # a local copy, port 8766 (or: aws s3 sync to a bucket)
+uv run what-the-midi sqlite data/db data/sqlite --name what-the-midi-dev
+sqlite-convert -db data/sqlite/what-the-midi-dev-exact.sqlite -to file://$PWD/data/sqlite-store -id what-the-midi-dev-exact -preset reader
+uv run what-the-midi serve-static data/sqlite-store --port 8768
+# http://127.0.0.1:8765/?backend=static&static=<url>  or  ?backend=sqlite&sqlite=<url>&db=<name>
+node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static --sqlite data/sqlite-store --db what-the-midi-dev
 ```
 
-The page reads the index with range GETs: 12 to 75 KB at open, then 2
-rounds of GETs and about 70 KB per search. The parts of a large index go
-in one static index (16 bytes per note: 27.8 GB for the 1.74 G notes of
-`collect/`). It shows the number of matches
-and of files, and the notes around the first 10 matches, but not the
-ranking, the score and the player of the server. See
-`whatthemidi/static.py` and `bench/README.md`.
+- **Same results:** the files are numbered in rank order (most copies
+  first), so the results of a search are the first files that contain
+  it, on every backend. The files of one family (near copies, excerpts,
+  other keys) show as one result. `bench/parity.mjs` runs the same
+  searches on the backends and compares every field.
+- **Static index (`whatthemidi/static.py`):** one tree per mode over the
+  suffix array, a shared text, and a record per file. The nodes on the
+  way down hold the number of files and the 50 first files of each
+  child, so a search reads 2 rounds of GETs, then the records of the
+  results. 17.7 bytes per note and mode, about 130 GB for 4 modes of the
+  full collection, in files of 256 MiB (a CDN caches them).
+- **SQLite (`whatthemidi/sqlite_export.py`):** one FTS5 database per mode
+  (tokens of 4 values, 6 in the modes with 12 values), with a table of
+  the patterns shorter than a token, and a database of the records. The
+  reader is a private package of reduck-sqlite: Vite takes it from
+  `../reduck-sqlite/reader` (`READER=`), and without it the page has no
+  SQLite backend.
+- The page shows the number of files, not of matches: FTS5 cannot count
+  the matches.
 
 Tests: `uv run pytest`.
 
@@ -107,30 +136,44 @@ that the server searches one after the other.
 
 ### Search
 
-`sa_search` finds the range of suffixes that start with the query. We
-group the first 100,000 matches by file, and return the files with the
-best score first: `log2(1 + matches in the file) + log2(copies of its
-melody)`. A melody found in many files is probably a well-known song. A
-file that repeats the query many times is often a loop or an exercise,
-so the number of matches counts less and less. The server
-returns at most 50 files and accepts at most 64 notes per query.
+`sa_search` finds the range of suffixes that start with the query. The
+files are numbered in rank order: most copies first, then most versions,
+then by name (`collect/build.py`). A melody found in many files is
+probably a well-known song, so the results are the first files of the
+range. The summaries of `whatthemidi/summary.py` give the number of
+files and the first files of a range without reading it: for each block
+of 4,096 suffixes, its 50 smallest file ids and how many of its suffixes
+repeat a file. On the 10 tunes of `collect/evaluate.py`, this order puts
+the right piece first for 8 tunes, against 7 for the score of the
+server before (`log2(1 + matches) + log2(copies)`).
+
+A query has at most 64 notes. The page shows 10 results.
 
 ### Approximate search
 
 When the exact search finds fewer files than the page shows, the
-approximate search (`whatthemidi/approx.py`) adds files where the query
-matches with extra notes between its notes (at most 3 between 2 query
-notes) or with notes missing (at most 2 in a row, for a wrong note in the
-query):
+approximate search adds files where the query matches with extra notes
+between its notes (at most 3 between 2 query notes) or with notes missing
+(at most 2 in a row, for a wrong note in the query).
 
-1. Seeds: exact pieces of the query (3 to 8 notes), each as short as
-   possible but with at most 5,000 occurrences, found with the suffix
-   array.
-2. The hits of the seeds are grouped by file and by transposition.
-3. Dynamic programming aligns the query with the region around the hits.
+In the page (`web/src/lib/search/approx.js`, the same on every backend):
 
-An approximate result has the score of an exact result minus 0.5 per
-extra note and 4 per missing note. The result card shows "≈ 2 extra" and
+1. Candidates: the files with the rarest 4-note pieces of the query
+   (pieces in at most 5,000 files), 100 at most.
+2. In the melody of each candidate: the regions around its exact pieces
+   of 3 notes, grouped by transposition, then the dynamic programming
+   that aligns the query.
+
+The server (`whatthemidi/approx.py`, for the CLI and `/api/search`) reads
+all the hits of its seeds (exact pieces of 3 to 8 notes with at most
+5,000 hits) with the suffix array, and aligns 400 regions. It finds more:
+on Italian Concerto 1 (100,000 first files), 23 files against 22 for the
+page, and on Italian Concerto 3, 2 against 0. A backend on a bucket
+cannot read that many hits.
+
+Approximate results come after the exact ones: fewest differences first
+(0.2 per extra note below the melody, 1 per extra note above it, 4 per
+missing note), then rank order. The result card shows "≈ 2 extra" and
 highlights only the matched notes.
 
 ### Memory
@@ -165,6 +208,16 @@ On an Apple M4 Max (16 cores, 128 GB RAM):
   the median query, 937 ms for the worst one (`bench/README.md`).
 
 ## API
+
+The primitives of the page (`web/src/lib/search/backends/server.js`):
+
+- `GET /api/info`: name, files, notes, modes
+- `POST /api/find` `{mode, patterns: [[values]], k, all_cap}`: for each
+  pattern, the number of files, the k first file ids and their families
+  (with `all_cap`: all the ids, or null when more files than all_cap)
+- `POST /api/records` `{ids}`: name, metadata, pitches, ticks, tempo
+
+And the search of the server, for scripts (the CLI uses it):
 
 - `GET /api/search?q=E5+D%235+E5&octave=0&transpose=0&limit=10&context=8`
 - `GET /api/context?doc=12&pos=40&len=9&context=8`: notes around a match

@@ -1,5 +1,5 @@
 <script>
-  import * as api from './api.js';
+  import { contextOf } from './search/core.js';
   import { formatTime, splitFile } from './notes.js';
   import { playNotes, stop } from './player.js';
   import Score from './Score.svelte';
@@ -14,8 +14,8 @@
   let playing = $state(false);
   let timer;
 
-  async function show(position) {
-    view = { ...(await api.context({ doc: result.doc, pos: position.pos, len: view.match.len })) };
+  function show(position) {
+    view = contextOf(result.record, position.pos, view.match.len);
   }
 
   function play() {
@@ -44,6 +44,7 @@
         ].filter(Boolean).join(', ')}</span>{/if}
         {#if result.versions > 1}<span class="tag" title="Number of similar melodies grouped in this result">{result.versions} versions</span>{/if}
         {#if result.copies > 1}<span class="tag" title="Number of files with this melody or a similar one">{result.copies} copies</span>{/if}
+        {#if result.similar}<span class="tag" title="Files of the same family (near copies, excerpts, other keys) also found: they are not listed">+{result.similar} similar</span>{/if}
       </p>
     </div>
     <button type="button" class="play" onclick={play} aria-label={playing ? 'Stop' : 'Play'}>

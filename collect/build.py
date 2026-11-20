@@ -12,6 +12,12 @@ store/neardup.npz, each melody is its own group):
   title written in a file (its text events)
 - copies: the number of files of the group (a melody found in many files
   is probably a well-known song); versions: the number of melodies
+
+The files are written in rank order: copies desc, then versions desc, then
+name. A search returns the first files that match, so every backend (the
+server, the static index, SQLite) gives the same results with no score. A
+melody is cut at MAX_NOTES notes: longer files are medleys or generated
+data, and the readers then read a bounded record per file.
 """
 
 import re
@@ -32,6 +38,7 @@ from sources import SOURCES  # noqa: E402
 
 # notes per index part: a part must stay under 2**31 notes (32-bit suffix arrays)
 PART_NOTES = 1_500_000_000
+MAX_NOTES = 65_536  # notes of a melody, at most
 HASH_NAME = re.compile(r"^[0-9a-f]{32,64}$", re.I)
 
 
@@ -119,7 +126,20 @@ def load_groups(store: Path):
         return dict(zip(z["keys"].tolist(), z["group"].tolist()))
 
 
-def build(store: Path, db_dir: Path, only=None, part_notes=PART_NOTES):
+def rank_order(copies, versions, names):
+    """File order of the index: copies desc, then versions desc, then name."""
+    return sorted(range(len(names)), key=lambda i: (-copies[i], -versions[i], names[i]))
+
+
+def cut(melody: Melody, n=MAX_NOTES) -> Melody:
+    """The first n notes of a melody."""
+    if len(melody) <= n:
+        return melody
+    return Melody(melody.pitches[:n], melody.ticks[:n], melody.ppq, melody.tempo_ticks, melody.tempo_mspq)
+
+
+def build(store: Path, db_dir: Path, only=None, part_notes=PART_NOTES, limit=None):
+    """limit: only the first files in rank order (a small index for development)."""
     present = {p.name.rsplit("-", 1)[0] for p in (store / "melodies").glob("*.npz")}
     sources = [s.name for s in SOURCES if s.name in present and (not only or s.name in only)]
     print("sources:", ", ".join(sources))
@@ -140,13 +160,17 @@ def build(store: Path, db_dir: Path, only=None, part_notes=PART_NOTES):
         t = min((title[k] for k in keys if k in title), default=(None, None))[1]
         use_title = bool(rank[0] and t)  # only checksum paths: the title is the name
         names.append(t.replace("/", "∕") if use_title else path)
-        titles.append(t)
+        titles.append(t if is_title(t) else None)  # the rules may be newer than the ingestion
         doc_source.append(source)
         from_title.append(use_title)
         doc_copies.append(sum(copies[k] for k in keys))
         versions.append(len(keys))
-        melodies.append(melody)
+        melodies.append(cut(melody))
     del members
+    order = rank_order(doc_copies, versions, names)[:limit]
+    names, titles, doc_source, from_title, doc_copies, versions, melodies = (
+        [x[i] for i in order]
+        for x in (names, titles, doc_source, from_title, doc_copies, versions, melodies))
     print(f"{n_melodies:,} melodies in {len(melodies):,} groups, "
           f"{sum(map(len, melodies)):,} notes to index")
 

@@ -1,5 +1,12 @@
 # bench: suffix array against SQLite FTS5
 
+The measurements here were made from 18 to 20 November 2026, with version 1
+of the static index (exact mode only) and the FTS5 database of the old
+`demo/sqlite-s3/build_db.py`. Both are in the git history (commit
+`6ab2388`). The web app now uses version 2 of the static index and the
+databases of `whatthemidi/sqlite_export.py` (see the main README), and
+`bench/parity.mjs` checks that its backends give the same results.
+
 `fts5.py` indexes the same melodies with SQLite FTS5 and compares the
 search time with the suffix array, locally and on
 [sqlite4all.reduck.ai](https://sqlite4all.reduck.ai/) (hosted SQLite
@@ -247,7 +254,7 @@ GET, 57 MB/s: `--dir` with `--latency` and `--mbps`), the best layout takes
 `whatthemidi/static.py` (`what-the-midi static`) cuts the suffix array of
 the shard into blocks. `web/src/lib/static-index.js` (7 KB, no
 WebAssembly, no dependency) reads them with GETs and range GETs, in a
-browser (`web/static.html`) or in Node. `bench/static.mjs` runs the same
+browser or in Node. `bench/static.mjs` runs the same
 190 queries and the same 40 visitors as `cold.mjs`, with the same network
 model and the same S3 store.
 

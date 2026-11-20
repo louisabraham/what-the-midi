@@ -30,6 +30,7 @@ from tqdm import tqdm
 
 from . import approx
 from .midi import is_title, parse_midi, ticks_to_seconds
+from .summary import Finder
 
 MODES = ("exact", "octave", "transpose", "transpose_octave")
 SEP = 255
@@ -251,6 +252,66 @@ class Database:
         self.titles = None
         if (db_dir / "titles.json").exists():
             self.titles = json.loads((db_dir / "titles.json").read_text())
+        self.families = np.load(db_dir / "doc_family.npy") if (db_dir / "doc_family.npy").exists() else None
+        self.dir, self.id_offset, self._finders = db_dir, 0, {}
+
+    # ------------------------------------------------ primitives of the web app (web/src/lib/search)
+
+    def finder(self, mode: str) -> Finder:
+        if mode not in self._finders:
+            self._finders[mode] = Finder(self.texts[mode], self.sas[mode], self.doc_starts,
+                                         self.id_offset, self.dir, mode)
+        return self._finders[mode]
+
+    def find_files(self, mode: str, patterns, k: int, all_cap: int = 0):
+        """For each pattern (values of the mode): {matches, files, ids}: the
+        number of files that contain it and the k smallest file ids. With
+        all_cap: ids holds all the files, or None when more than all_cap."""
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}")
+        out = []
+        for values in patterns:
+            if not 1 <= len(values) <= MAX_QUERY_NOTES or not all(0 <= v < SEP for v in values):
+                raise ValueError(f"1 to {MAX_QUERY_NOTES} values from 0 to {SEP - 1}")
+            if all_cap:
+                files, ids = self.finder(mode).find_all(bytes(values), all_cap)
+                out.append({"files": files, "ids": ids})
+            else:
+                matches, files, ids = self.finder(mode).find(bytes(values), k)
+                out.append({"matches": matches, "files": files, "ids": ids})
+        return out
+
+    def family(self, doc: int) -> int:
+        """The family of a file (local number): the file id of its first member."""
+        return int(self.families[doc]) if self.families is not None else doc + self.id_offset
+
+    def families_of(self, ids):
+        return [self.family(i) for i in ids]
+
+    def record(self, doc: int) -> dict:
+        """Everything the web app shows about a file (doc: local number)."""
+        a, b = int(self.doc_starts[doc]), int(self.doc_starts[doc + 1]) - 1
+        c, d = int(self.tempo_starts[doc]), int(self.tempo_starts[doc + 1])
+        title = self.titles[doc] if self.titles else None
+        return {
+            "id": doc + self.id_offset,
+            "name": self.names[doc],
+            "title": title if is_title(title) else None,
+            "source": self.source(doc),
+            "copies": int(self.copies[doc]) if self.copies is not None else 1,
+            "versions": int(self.versions[doc]) if self.versions is not None else 1,
+            "family": self.family(doc),
+            "ppq": int(self.ppq[doc]),
+            "pitches": self.texts["exact"][a:b].tolist(),
+            "ticks": self.ticks[a:b].tolist(),
+            "tempo": {"ticks": self.tempo_ticks[c:d].tolist(), "mspq": self.tempo_mspq[c:d].tolist()},
+        }
+
+    def records(self, ids):
+        for i in ids:
+            if not 0 <= i < len(self.names):
+                raise ValueError(f"unknown file {i}")
+        return [self.record(i) for i in ids]
 
     def source(self, doc: int):
         """Name of the collection of a file, or None."""
@@ -426,6 +487,8 @@ class MultiDatabase:
     def __init__(self, parts):
         self.parts = parts
         self.offsets = np.r_[0, np.cumsum([len(p.names) for p in parts])]
+        for part, offset in zip(parts, self.offsets):
+            part.id_offset = int(offset)  # before the first find(): the finders keep it
         self.names = _Names(parts, self.offsets)
         self.meta = {
             "version": FORMAT_VERSION,
@@ -433,6 +496,37 @@ class MultiDatabase:
             "files": sum(p.meta["files"] for p in parts),
             "notes": sum(p.meta["notes"] for p in parts),
         }
+
+    def find_files(self, mode, patterns, k, all_cap=0):
+        """Database.find_files over the parts: file ids continue from one part to the next."""
+        out = [{"matches": 0, "files": 0, "ids": []} for _ in patterns]
+        for part in self.parts:
+            for o, r in zip(out, part.find_files(mode, patterns, k, all_cap)):
+                o["matches"] += r.get("matches", 0)
+                o["files"] += r["files"]
+                if o["ids"] is None or r["ids"] is None:
+                    o["ids"] = None
+                else:  # the ids of a part are larger than those before
+                    o["ids"] = o["ids"] + r["ids"] if all_cap else (o["ids"] + r["ids"])[:k]
+        if all_cap:
+            for o in out:
+                if o["files"] > all_cap:
+                    o["ids"] = None
+        return out
+
+    def families_of(self, ids):
+        out = []
+        for i in ids:
+            part, local = self._locate(i)
+            out.append(part.family(local))
+        return out
+
+    def records(self, ids):
+        out = []
+        for i in ids:
+            part, local = self._locate(i)
+            out.append({**part.record(local), "id": i})
+        return out
 
     def _locate(self, doc):
         if not 0 <= doc < len(self.names):

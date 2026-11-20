@@ -77,6 +77,8 @@ def main():
     p = sub.add_parser("build", help="build the index from the store")
     p.add_argument("db_dir", type=Path)
     p.add_argument("--only", nargs="*", help="only these sources")
+    p.add_argument("--limit", type=int, default=None,
+                   help="only the first files in rank order (a small index for development)")
     args = parser.parse_args()
 
     archives, store = args.data / "archives", args.data / "store"
@@ -129,7 +131,7 @@ def main():
     elif args.command == "build":
         from build import build
 
-        print(json.dumps(build(store, args.db_dir, args.only), indent=1))
+        print(json.dumps(build(store, args.db_dir, args.only, limit=args.limit), indent=1))
 
 
 if __name__ == "__main__":

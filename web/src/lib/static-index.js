@@ -1,23 +1,27 @@
-// Search a melody in a static index (whatthemidi/static.py) with HTTP GETs
-// only: S3, a CDN, or any static host that answers range requests. No
+// Reads a static index (whatthemidi/static.py, version 2) with HTTP GETs
+// only: S3, R2, a CDN, or any static host that answers range requests. No
 // server, no dependency: it runs in a browser and in Node.
 //
-//   const index = await StaticIndex.open(httpStore('https://<bucket>.s3.<region>.amazonaws.com/<prefix>'));
-//   const r = await index.search([76, 75, 76, 75, 76, 71, 74, 72, 69]);
-//   r.matches     occurrences of the sequence
-//   r.files       files that contain it
-//   r.positions   start in the text of the first occurrences
+//   const ix = await StaticIndex.open(httpStore('https://<bucket host>/<prefix>'));
+//   await ix.find('exact', [76, 75, 76, 75, 76, 71, 74, 72, 69], 50)   {matches, files, ids}
+//   await ix.findAll('transpose', values, 5000)                        {files, ids or null}
+//   await ix.docs(ids)        {start, family, record, end} of each file
+//   await ix.records(ids)     name, metadata, pitches, ticks, tempo of each file
 //
-// A search goes down the tree from the root (in memory after open) to the
-// leaves: one round of GETs per level, the node of the first and of the
-// last match in parallel. It reads the text only to check the one key that
-// can be shorter than the query, and the dup bytes only when the matches
-// fill more than the 2 leaves at their ends.
+// A search goes down the tree of its mode from the root to the 2 leaves at
+// the ends of its range: one round of GETs per level, the nodes of the first
+// and of the last match in parallel. The nodes on the way hold the summaries
+// of the children between them (file ids and dup counts), so the search has
+// the number of files and the first files with no other read. It reads the
+// text only to check the one key that can be shorter than the query.
 
 const LESS = -1;
 const EQUAL = 0;
 const GREATER = 1;
 const UNKNOWN = 2;
+const SEP = 255;
+const FORMAT = 'what-the-midi-static';
+const VERSION = 2;
 
 /** GETs <base>/<key>: a public bucket, a CDN, a static server. */
 export function httpStore(base, { headers = {}, fetch: f = (...a) => globalThis.fetch(...a) } = {}) {
@@ -44,7 +48,7 @@ function u32(bytes, off, n) {
   return new Uint32Array(bytes.slice(off, off + 4 * n).buffer);
 }
 
-/** The keys of a node: c[i] notes of the key before, then len[i] notes from the node. */
+/** The keys of a node: c[i] values of the key before, then len[i] values from the node. */
 function keys(bytes, off, n, c, len) {
   const out = new Array(n);
   let prev = new Uint8Array(0);
@@ -55,7 +59,18 @@ function keys(bytes, off, n, c, len) {
     off += len[i];
     out[i] = prev = k;
   }
-  return out;
+  return [out, off];
+}
+
+function varint(b, at) {
+  let v = 0;
+  let shift = 0;
+  for (;;) {
+    const x = b[at.o++];
+    v += (x & 0x7f) * 2 ** shift;
+    if (x < 0x80) return v;
+    shift += 7;
+  }
 }
 
 function internalNode(b) {
@@ -65,20 +80,35 @@ function internalNode(b) {
   const pos = arr(), part = arr(), off = arr(), size = arr();
   const c = b.subarray(o, o + n);
   const len = b.subarray(o + n, o + 2 * n);
-  return { n, first, pos, part, off, size, keys: keys(b, o + 2 * n, n, c, len) };
+  const [ks, end] = keys(b, o + 2 * n, n, c, len);
+  // summaries: ids (the k smallest distinct file ids) and hist (#{dup >= m}, m = 1..)
+  const at = { o: end };
+  const sums = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const count = varint(b, at);
+    const ids = new Array(count);
+    for (let j = 0, id = 0; j < count; j++) ids[j] = id += varint(b, at);
+    const h = varint(b, at);
+    const hist = new Array(h);
+    for (let j = 0; j < h; j++) hist[j] = varint(b, at);
+    sums[i] = { ids, hist };
+  }
+  return { n, first, pos, part, off, size, keys: ks, sums };
 }
 
 function leafNode(b, first) {
   const n = u32(b, 0, 1)[0];
   const pos = u32(b, 4, n);
   let o = 4 + 4 * n;
+  const ids = new Uint32Array(n);
+  for (let i = 0; i < n; i++, o += 3) ids[i] = b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
   const c = b.subarray(o, o + n);
   const len = b.subarray(o + n, o + 2 * n);
   const dup = b.subarray(o + 2 * n, o + 3 * n);
-  return { n, first, pos, dup, keys: keys(b, o + 3 * n, n, c, len) };
+  return { n, first, pos, ids, dup, keys: keys(b, o + 3 * n, n, c, len)[0] };
 }
 
-/** Compares the suffix that starts with key to the query, on the first q.length notes. */
+/** Compares the suffix that starts with key to the query, on the first q.length values. */
 function cmp(key, q) {
   const n = Math.min(key.length, q.length);
   for (let i = 0; i < n; i++) {
@@ -87,23 +117,48 @@ function cmp(key, q) {
   return key.length >= q.length ? EQUAL : UNKNOWN;
 }
 
+/** The values of a mode from the exact text t (n values; t has one more byte for the intervals). */
+function modeValues(t, mode, n) {
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = t[i];
+    if (mode === 'exact') out[i] = p;
+    else if (mode === 'octave') out[i] = p === SEP ? SEP : p % 12;
+    else {
+      const next = t[i + 1];
+      if (p === SEP || next === undefined || next === SEP) out[i] = SEP;
+      else out[i] = mode === 'transpose' ? next - p + 127 : (((next - p) % 12) + 12) % 12;
+    }
+  }
+  return out;
+}
+
+const SMALLEST = (lists, k) => {
+  const all = new Set();
+  for (const l of lists) for (const id of l) all.add(id);
+  return [...all].sort((a, b) => a - b).slice(0, k);
+};
+
 export class StaticIndex {
   constructor(store, prefix) {
     this.store = store;
     this.prefix = prefix ? prefix.replace(/\/*$/, '/') : '';
-    this.nodes = new Map(); // "level/index" -> Promise of a node
-    this.stats = { gets: 0, bytes: 0, rounds: 0, checks: 0 };
+    this.nodes = new Map(); // "mode/level/index" -> Promise of a node
+    this.roots = new Map();
+    this.docBlocks = new Map();
+    this.recordCache = new Map();
+    this.stats = { requests: 0, bytes: 0, rounds: 0, checks: 0 };
   }
 
-  /** Reads manifest.json and root.bin (1 round of 2 GETs). */
+  /** Reads manifest.json and the root of the exact mode (1 round of 2 GETs). */
   static async open(store, { prefix = '' } = {}) {
     const ix = new StaticIndex(store, prefix);
-    const [m, root] = await ix.round([ix.get('manifest.json'), ix.get('root.bin')]);
+    const [m] = await ix.round([ix.get('manifest.json')]);
     ix.m = JSON.parse(new TextDecoder().decode(m));
-    if (ix.m.format !== 'what-the-midi-static' || ix.m.version !== 1) {
-      throw new Error(`not a static index of version 1: ${ix.m.format} ${ix.m.version}`);
+    if (ix.m.format !== FORMAT || ix.m.version !== VERSION) {
+      throw new Error(`not a static index of version ${VERSION}: ${ix.m.format} ${ix.m.version}`);
     }
-    ix.root = internalNode(root);
+    if (ix.m.modes.exact) await ix.root('exact');
     return ix;
   }
 
@@ -114,7 +169,7 @@ export class StaticIndex {
   async get(key) {
     const b = await this.store.get(this.prefix + key);
     if (!b) throw new Error(`no object ${this.prefix + key}`);
-    this.stats.gets++;
+    this.stats.requests++;
     this.stats.bytes += b.length;
     return b;
   }
@@ -122,20 +177,31 @@ export class StaticIndex {
   async range(key, off, n) {
     const b = await this.store.getRange(this.prefix + key, off, n);
     if (!b || b.length !== n) throw new Error(`${this.prefix + key}: ${b?.length} bytes at ${off}, expected ${n}`);
-    this.stats.gets++;
+    this.stats.requests++;
     this.stats.bytes += n;
     return b;
   }
 
   /** Waits for GETs sent at the same time: one round trip. */
   async round(promises) {
-    const gets = this.stats.gets;
+    const requests = this.stats.requests;
     const out = await Promise.all(promises);
-    if (this.stats.gets > gets) this.stats.rounds++;
+    if (this.stats.requests > requests) this.stats.rounds++;
     return out;
   }
 
-  /** n bytes of the text or of dup from rank or position start. */
+  root(mode) {
+    if (!this.m.modes[mode]) throw new Error(`this index has no ${mode} mode`);
+    let p = this.roots.get(mode);
+    if (!p) {
+      p = this.get(this.m.modes[mode].root).then(internalNode);
+      p.catch(() => this.roots.delete(mode));
+      this.roots.set(mode, p);
+    }
+    return p;
+  }
+
+  /** n bytes of a stream cut in parts (text, docs, records) from offset start. */
   async bytes(kind, start, n) {
     const { part_bytes: size, parts } = this.m[kind];
     const pieces = [];
@@ -153,13 +219,13 @@ export class StaticIndex {
     return out;
   }
 
-  /** Child i of an internal node; its nodes are at level `level`. */
-  child(node, i, level) {
+  /** Child i of an internal node; its nodes are at level `level` of the mode. */
+  child(mode, node, i, level) {
     const index = node.first + i;
-    const id = `${level}/${index}`;
+    const id = `${mode}/${level}/${index}`;
     let p = this.nodes.get(id);
     if (!p) {
-      const part = this.m.levels[level].parts[node.part[i]];
+      const part = this.m.modes[mode].levels[level].parts[node.part[i]];
       p = this.range(part, node.off[i], node.size[i]).then((b) =>
         level === 0 ? leafNode(b, index * this.m.leaf) : internalNode(b));
       p.catch(() => this.nodes.delete(id));
@@ -168,16 +234,16 @@ export class StaticIndex {
     return p;
   }
 
-  /** cmp of the suffix at pos, with its text when its key is shorter than the query. */
-  compare(pos, key, q, checked) {
+  /** cmp of the suffix at pos, with the text when its key is shorter than the query. */
+  compare(mode, pos, key, q, checked) {
     const r = cmp(key, q);
     if (r !== UNKNOWN) return r;
     let p = checked.get(pos);
     if (p === undefined) {
       this.stats.checks++;
-      const n = Math.min(q.length, this.m.notes - pos);
+      const n = Math.min(q.length + 1, this.m.notes - pos);
       p = this.round([this.bytes('text', pos, n)]).then(([t]) => {
-        const v = cmp(t, q);
+        const v = cmp(modeValues(t, mode, Math.min(q.length, n)), q);
         return v === UNKNOWN ? LESS : v; // a suffix shorter than the query comes first
       });
       checked.set(pos, p);
@@ -186,12 +252,12 @@ export class StaticIndex {
   }
 
   /** The first entry of the node for which test(compare) is true (or node.n). */
-  async first(node, q, test, checked) {
+  async first(mode, node, q, test, checked) {
     let lo = 0;
     let hi = node.n;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      let r = this.compare(node.pos[mid], node.keys[mid], q, checked);
+      let r = this.compare(mode, node.pos[mid], node.keys[mid], q, checked);
       if (typeof r !== 'number') r = await r;
       if (test(r)) hi = mid;
       else lo = mid + 1;
@@ -200,92 +266,150 @@ export class StaticIndex {
   }
 
   /**
-   * Searches a sequence of note values (for the exact mode: MIDI numbers).
-   * Returns {matches, files, lo, hi, positions}: [lo, hi) is the range of
-   * ranks of the suffixes that start with the sequence.
+   * The range of the suffixes that start with q: {start, end, inner, edges}.
+   * inner: the children fully inside the range, {sum, mode, node, i, level};
+   * edges: the ranks of the 2 leaves at its ends that are in the range,
+   * {leaf, from, to}.
    */
-  async search(notes, { limit = 10 } = {}) {
-    const q = Uint8Array.from(notes);
-    if (q.length < 1 || q.length > this.m.cap) throw new RangeError(`1 to ${this.m.cap} notes`);
+  async locate(mode, q) {
+    if (q.length < 1 || q.length > this.m.cap) throw new RangeError(`1 to ${this.m.cap} values`);
     const checked = new Map();
     const notLess = (r) => r !== LESS;
     const greater = (r) => r === GREATER;
-
-    let lo = this.root;
-    let hi = this.root;
-    for (let level = this.m.levels.length - 1; level >= 0; level--) {
-      const a = Math.max(0, (await this.first(lo, q, notLess, checked)) - 1);
-      const b = Math.max(0, (await this.first(hi, q, greater, checked)) - 1);
-      [lo, hi] = await this.round([this.child(lo, a, level), this.child(hi, b, level)]);
+    const inner = [];
+    const levels = this.m.modes[mode].levels.length;
+    let lo = await this.root(mode);
+    let hi = lo;
+    for (let level = levels - 1; level >= 0; level--) {
+      const a = Math.max(0, (await this.first(mode, lo, q, notLess, checked)) - 1);
+      const b = Math.max(0, (await this.first(mode, hi, q, greater, checked)) - 1);
+      const add = (node, i) => inner.push({ sum: node.sums[i], node, i, level });
+      if (lo === hi) for (let i = a + 1; i < b; i++) add(lo, i);
+      else {
+        for (let i = a + 1; i < lo.n; i++) add(lo, i);
+        for (let i = 0; i < b; i++) add(hi, i);
+      }
+      [lo, hi] = await this.round([this.child(mode, lo, a, level), this.child(mode, hi, b, level)]);
     }
-    const loLeaf = lo;
-    const hiLeaf = hi;
-    const start = loLeaf.first + (await this.first(loLeaf, q, notLess, checked));
-    const end = hiLeaf.first + (await this.first(hiLeaf, q, greater, checked));
+    const s = await this.first(mode, lo, q, notLess, checked);
+    const e = await this.first(mode, hi, q, greater, checked);
+    const start = lo.first + s;
+    const end = hi.first + e;
+    const edges = [];
+    if (start < end) {
+      if (lo === hi) edges.push({ leaf: lo, from: s, to: e });
+      else edges.push({ leaf: lo, from: s, to: lo.n }, { leaf: hi, from: 0, to: e });
+    }
+    return { start, end, inner: start < end ? inner : [], edges };
+  }
 
-    // files = matches - #{rank in [start, end) : dup >= m}
+  /** {matches, files, ids}: the number of files with the values q, and the k smallest file ids. */
+  async find(mode, q, k) {
+    q = Uint8Array.from(q);
+    const { start, end, inner, edges } = await this.locate(mode, q);
     const m = q.length;
     let dups = 0;
-    const loEnd = loLeaf.first + loLeaf.n;
-    for (let r = start; r < Math.min(end, loEnd); r++) if (loLeaf.dup[r - loLeaf.first] >= m) dups++;
-    if (hiLeaf.first !== loLeaf.first) {
-      for (let r = Math.max(start, hiLeaf.first); r < end; r++) if (hiLeaf.dup[r - hiLeaf.first] >= m) dups++;
-      if (hiLeaf.first > loEnd && start < end) {
-        const [d] = await this.round([this.bytes('dup', loEnd, hiLeaf.first - loEnd)]);
-        for (let i = 0; i < d.length; i++) if (d[i] >= m) dups++;
-      }
+    const lists = [];
+    for (const { sum } of inner) {
+      dups += sum.hist[m - 1] ?? 0;
+      lists.push(sum.ids);
     }
-
-    const positions = [];
-    for (let r = start; r < end && positions.length < limit; r++) {
-      const leaf = r < loEnd ? loLeaf : r >= hiLeaf.first ? hiLeaf : null;
-      if (!leaf) break;
-      positions.push(leaf.pos[r - leaf.first]);
+    for (const { leaf, from, to } of edges) {
+      for (let r = from; r < to; r++) if (leaf.dup[r] >= m) dups++;
+      lists.push(leaf.ids.subarray(from, to));
     }
-    return { matches: end - start, files: end - start - dups, lo: start, hi: end, positions };
+    return { matches: end - start, files: end - start - dups, ids: SMALLEST(lists, k) };
   }
 
-  /** Notes of the text from position start (for the notes around a match). */
-  async text(start, n) {
-    start = Math.max(0, start);
-    const [t] = await this.round([this.bytes('text', start, Math.min(n, this.m.notes - start))]);
-    return t;
+  /** {files, ids}: all the files with the values q, ascending, or ids null when more than cap. */
+  async findAll(mode, q, cap) {
+    const r = await this.find(mode, q, this.m.k);
+    if (r.files > cap) return { files: r.files, ids: null };
+    if (r.files <= this.m.k) return { files: r.files, ids: r.ids };
+    const { inner, edges } = await this.locate(mode, Uint8Array.from(q));
+    const ids = new Set();
+    for (const { leaf, from, to } of edges) for (let i = from; i < to; i++) ids.add(leaf.ids[i]);
+    // a child with fewer than k files has them all in its summary; open the others
+    let todo = inner;
+    while (todo.length) {
+      const open = todo.filter((x) => x.sum.ids.length >= this.m.k);
+      for (const x of todo) if (x.sum.ids.length < this.m.k) x.sum.ids.forEach((id) => ids.add(id));
+      const nodes = await this.round(open.map((x) => this.child(mode, x.node, x.i, x.level)));
+      todo = [];
+      nodes.forEach((node, j) => {
+        if (open[j].level === 0) node.ids.forEach((id) => ids.add(id));
+        else for (let i = 0; i < node.n; i++) todo.push({ sum: node.sums[i], node, i, level: open[j].level - 1 });
+      });
+    }
+    return { files: ids.size, ids: [...ids].sort((a, b) => a - b) };
   }
 
-  /**
-   * The file of each position: {file, name, title, start, end, offset}
-   * (start and end: the notes of the file in the text). 1 round of GETs of
-   * files-<k>.json: the files that have notes in positions
-   * [k * files_chunk_notes, (k + 1) * files_chunk_notes). Needs an index
-   * built with names.
-   */
-  async files(positions) {
-    const size = this.m.files_chunk_notes;
-    if (!size) throw new Error('this index has no file names');
-    this.chunks ??= new Map();
-    const ks = positions.map((p) => Math.floor(p / size));
-    for (const k of new Set(ks)) {
-      if (!this.chunks.has(k)) {
-        const p = this.get(`files-${String(k).padStart(5, '0')}.json`).then((b) => JSON.parse(new TextDecoder().decode(b)));
-        p.catch(() => this.chunks.delete(k));
-        this.chunks.set(k, p);
+  /** The docs entries of file ids: {start, family, record, end} (1 round, blocks of 256 files). */
+  async docs(ids) {
+    const BLOCK = 256;
+    const total = this.m.files + 1; // one more entry: the end of the last record
+    const blocks = [...new Set(ids.flatMap((id) => [Math.floor(id / BLOCK), Math.floor((id + 1) / BLOCK)]))];
+    await this.round(blocks.map((b) => {
+      let p = this.docBlocks.get(b);
+      if (!p) {
+        const n = Math.min(BLOCK, total - b * BLOCK);
+        p = this.bytes('docs', b * BLOCK * 16, n * 16).then((raw) => new DataView(raw.buffer, raw.byteOffset, raw.length));
+        p.catch(() => this.docBlocks.delete(b));
+        this.docBlocks.set(b, p);
       }
-    }
-    const chunks = await this.round([...new Set(ks)].map((k) => this.chunks.get(k)));
-    const byK = new Map([...new Set(ks)].map((k, i) => [k, chunks[i]]));
-    return positions.map((p, i) => {
-      const c = byK.get(ks[i]);
-      let lo = 0;
-      let hi = c.names.length;
-      while (hi - lo > 1) {
-        const mid = (lo + hi) >> 1;
-        if (c.starts[mid] <= p) lo = mid;
-        else hi = mid;
-      }
-      return {
-        file: c.first + lo, name: c.names[lo], title: c.titles?.[lo],
-        start: c.starts[lo], end: c.starts[lo + 1] - 1, offset: p - c.starts[lo],
-      };
-    });
+      return p;
+    }));
+    const entry = async (id) => {
+      const v = await this.docBlocks.get(Math.floor(id / BLOCK));
+      const o = (id % BLOCK) * 16;
+      return { start: v.getUint32(o, true), family: v.getUint32(o + 4, true), record: Number(v.getBigUint64(o + 8, true)) };
+    };
+    return Promise.all(ids.map(async (id) => ({ ...(await entry(id)), end: (await entry(id + 1)).record })));
   }
+
+  /** The records of file ids (1 round for the docs entries, 1 for the records). */
+  async records(ids) {
+    const missing = [...new Set(ids.filter((id) => !this.recordCache.has(id)))];
+    if (missing.length) {
+      const entries = await this.docs(missing);
+      const raws = await this.round(entries.map((e) => this.bytes('records', e.record, e.end - e.record)));
+      missing.forEach((id, j) => this.recordCache.set(id, parseRecord(raws[j], id, entries[j].family, this.m.sources)));
+    }
+    return ids.map((id) => this.recordCache.get(id));
+  }
+}
+
+/** A record of static.py record(). */
+export function parseRecord(b, id, family, sources) {
+  const v = new DataView(b.buffer, b.byteOffset, b.length);
+  const dec = new TextDecoder();
+  let o = 0;
+  const ppq = v.getUint32(0, true);
+  const copies = v.getUint32(4, true);
+  const versions = v.getUint32(8, true);
+  const source = v.getUint16(12, true);
+  o = 14;
+  const nameLen = v.getUint16(o, true);
+  const name = dec.decode(b.subarray(o + 2, o + 2 + nameLen));
+  o += 2 + nameLen;
+  const titleLen = v.getUint16(o, true);
+  const title = titleLen === 65535 ? null : dec.decode(b.subarray(o + 2, o + 2 + titleLen));
+  o += 2 + (titleLen === 65535 ? 0 : titleLen);
+  const t = v.getUint16(o, true);
+  o += 2;
+  const tempo = { ticks: [], mspq: [] };
+  for (let i = 0; i < t; i++) tempo.ticks.push(v.getUint32(o + 4 * i, true));
+  for (let i = 0; i < t; i++) tempo.mspq.push(v.getUint32(o + 4 * (t + i), true));
+  o += 8 * t;
+  const n = v.getUint32(o, true);
+  o += 4;
+  const pitches = b.slice(o, o + n);
+  o += n;
+  const ticks = new Array(n);
+  const at = { o };
+  for (let i = 0, tick = 0; i < n; i++) ticks[i] = tick += varint(b, at);
+  return {
+    id, name, title, source: source === 65535 ? null : sources[source], copies, versions, family, ppq,
+    pitches: [...pitches], ticks, tempo,
+  };
 }
