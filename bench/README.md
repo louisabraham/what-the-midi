@@ -12,8 +12,8 @@ time of a search, also on a database of maximal size (1 GiB).
 
 **With no server** (a page that reads S3 with range GETs): the static
 suffix array of the full collection (27.8 GB) answers a new visitor's first
-search in 177 ms, against 523 ms for FTS5 with the reduck-sqlite reader
-(812 ms with the fzstd of a browser), with 39 times fewer bytes.
+search in 177 ms, against 486 ms for FTS5 with the reduck-sqlite reader
+(520 ms with the fzstd of a browser), with 14 times fewer bytes.
 
 ## Method
 
@@ -358,43 +358,72 @@ allows the `Range` header.
 
 `what-the-midi static data/db-all` puts the 2 parts of the index in one
 text and builds its suffix array again (pydivsufsort, 32-bit: up to 2^31
-notes), so a search still reads one tree. FTS5: `data/fts5-all.sqlite`
-(already optimized), written by `sqlite-convert -preset reader
--optimize=false` as `all-f16`, the settings of `v6-f16`. The queries:
-`data/bench/all-queries.json`, the 190 queries of `fts5.py bench` on the
-full index, with their number of files.
+notes), so a search still reads one tree. FTS5, 2 databases with the
+same FTS5 table (`fts5.py`, optimized), written by `sqlite-convert
+-preset reader -optimize=false`:
 
-|        | Static suffix array                                     | FTS5 (`all-f16`)            |
-| ------ | ------------------------------------------------------- | --------------------------- |
-| Stored | 27.8 GB (6 files of leaves, 24.0 GB), 3,334 objects     | 5.1 GB, 5,569 chunks        |
-| Build  | 8 min, 26.3 GB of RAM                                   | 26 min for FTS5, then 1 min |
-| Upload | 26 min (18 MB/s)                                        | 10 min                      |
-| Open   | 75 KB: the manifest and a root of 1,661 children        | 7.0 MB: the interior pages  |
-| Tree   | 425,197 leaves, 1,661 internal nodes: 2 rounds a search |                             |
+- `all-f16`: `data/fts5-all.sqlite`, converted on 18 November, with every
+  interior page in bundles, the settings of `v6-f16`. Its open reads the
+  bundles (7.0 MB).
+- `what-the-midi-all`: the database of the demo
+  (`demo/sqlite-s3/build_db.py`: the rows in order of copies, and a table
+  of the files), converted on 20 November with `-bundle-max 256`, now in
+  the reader preset: 1 bundle (0.56 MB) with the top 2 levels of each
+  B-tree. The open of the reader (reduck-sqlite `ff4784a`) does not wait
+  for it: the first search reads it.
 
-On S3, on 19 November at 01:33, one run after the other (40 visitors):
+The queries: `data/bench/all-queries.json`, the 190 queries of
+`fts5.py bench` on the full index, with their number of files.
 
-| Layout                                 | Open   | 1st query | Open + 1st (p90)    | 2nd query  | Downloaded  |
-| -------------------------------------- | ------ | --------- | ------------------- | ---------- | ----------- |
-| FTS5 `all-f16`, fzstd, warm-up         | 537 ms | 275 ms    | 812 ms (1,207 ms)   | 231 ms     | 8.5 MB      |
-| FTS5 `all-f16`, native zstd, warm-up   | 301 ms | 223 ms    | 523 ms (841 ms)     | 153 ms     | 8.5 MB      |
-| static, 4,096 per leaf, files of 4 GiB | 34 ms  | 143 ms    | **177 ms** (269 ms) | **125 ms** | **0.22 MB** |
+|        | Static suffix array                                     | FTS5 `all-f16`              | FTS5 `what-the-midi-all`             |
+| ------ | ------------------------------------------------------- | --------------------------- | ------------------------------------ |
+| Stored | 27.8 GB (6 files of leaves, 24.0 GB), 3,334 objects     | 5.1 GB, 5,569 chunks        | 5.2 GB, 5,843 chunks                 |
+| Build  | 8 min, 26.3 GB of RAM                                   | 26 min for FTS5, then 1 min | 35 min for the database, then 9 s    |
+| Upload | 26 min (18 MB/s)                                        | 10 min                      | 5 min                                |
+| Open   | 75 KB: the manifest and a root of 1,661 children        | 7.0 MB: the interior pages  | the manifest only                    |
+| Tree   | 425,197 leaves, 1,661 internal nodes: 2 rounds a search |                             | 0.56 MB of top levels, at 1st search |
+
+On S3, 40 visitors. The static index and `all-f16` on 19 November at
+01:33, `what-the-midi-all` on 20 November at 01:05 (2 runs of each
+decoder: the second is within 15 ms on open + 1st):
+
+| Layout                                         | Open   | 1st query | Open + 1st (p90)    | 2nd query  | Downloaded  |
+| ---------------------------------------------- | ------ | --------- | ------------------- | ---------- | ----------- |
+| FTS5 `all-f16`, fzstd, warm-up                 | 537 ms | 275 ms    | 812 ms (1,207 ms)   | 231 ms     | 8.5 MB      |
+| FTS5 `all-f16`, native zstd, warm-up           | 301 ms | 223 ms    | 523 ms (841 ms)     | 153 ms     | 8.5 MB      |
+| FTS5 `what-the-midi-all`, fzstd, warm-up       | 204 ms | 297 ms    | 520 ms (979 ms)     | 231 ms     | 3.05 MB     |
+| FTS5 `what-the-midi-all`, native zstd, warm-up | 197 ms | 293 ms    | 486 ms (842 ms)     | 212 ms     | 3.05 MB     |
+| static, 4,096 per leaf, files of 4 GiB         | 34 ms  | 143 ms    | **177 ms** (269 ms) | **125 ms** | **0.22 MB** |
+
+On 20 November from 01:13 to 01:17 the link was slower (ping 62 ms to
+S3, 84 ms for a GET of a small object on an open connection). One run
+after the other, open + 1st (p90): static 202 ms (535 ms), FTS5
+`what-the-midi-all` native 1,358 ms (2,367 ms) and fzstd 1,300 ms
+(2,507 ms), static again 366 ms (542 ms). A slow link costs FTS5 more:
+it makes about 30 GETs for a first search, against 2 or 3 for the static
+index.
 
 The 190 queries of the static index, each on a new index: 139 ms median,
 p90 224 ms, max 383 ms on S3; 27 ms, 38 ms and 113 ms in the model of
 `cold.mjs` (open + first: 39 ms, p90 52 ms, as for the shard).
 
-- **3 to 4.6 times faster than FTS5 for a new visitor** (177 ms against
-  523 ms native and 812 ms fzstd), with 39 times fewer bytes. The second
-  search is also faster (125 ms against 153 ms and 231 ms).
+- **2.7 to 2.9 times faster than the best FTS5 layout for a new
+  visitor** (177 ms against 486 ms native and 520 ms fzstd), with 14
+  times fewer bytes (0.22 MB against 3.05 MB). The second search is also
+  faster (125 ms against 212 ms and 231 ms).
+- **The bundle of the top levels helps FTS5 most with fzstd:** open + 1st
+  goes from 812 ms to 520 ms (fzstd) and from 523 ms to 486 ms (native),
+  because a visitor decodes 3.05 MB instead of 8.5 MB. The open still
+  takes 200 ms (the head, then the manifest), and the second search is
+  slower than with `all-f16` (212 ms against 153 ms, native): it reads
+  interior pages that were in the bundles of `all-f16`.
 - **The static index grows with the collection, but not its search.**
   From the shard to the full collection (6.5 times the notes), open + 1st
   goes from 151 ms to 177 ms: the same 2 rounds. The first query takes
   26 ms more (143 ms against 117 ms), probably because the internal nodes
   (17 MB against 2.6 MB) and the leaves have more regions that no search
   read a short time before.
-  FTS5 goes from 312 ms to 523 ms (native): a visitor downloads 8.5 MB
-  instead of 2.4 MB, of which 7.0 MB at open.
+  FTS5 goes from 312 ms to 486 ms (native, `what-the-midi-all`).
 - **The query with the most matches** (32 notes, 3.77 M matches in 92
   files: a pattern that repeats inside a few files): 3.9 MB of `dup`
   bytes to count the files, 249 ms on S3.
@@ -447,6 +476,9 @@ aws s3 sync data/static/all-l4k s3://<bucket>/static/v1/all-l4k
 node bench/static.mjs --s3 <bucket> --region eu-west-3 --prefix static/v1/all-l4k --run visitors --queries data/bench/all-queries.json
 sqlite-convert -db data/fts5-all.sqlite -to s3://<bucket> -region eu-west-3 -id all-f16 -preset reader -optimize=false
 node bench/cold.mjs --s3 <bucket> --region eu-west-3 --db all-f16 --range-gets --warm-tokens [--zstd native] --queries data/bench/all-queries.json
+uv run demo/sqlite-s3/build_db.py data/db-all data/demo-all.sqlite   # 35 min
+sqlite-convert -db data/demo-all.sqlite -to s3://<bucket> -region eu-west-3 -id what-the-midi-all -preset reader -optimize=false
+node bench/cold.mjs --base https://<bucket>.s3.eu-west-3.amazonaws.com --db what-the-midi-all --range-gets --warm-tokens [--zstd native] --queries data/bench/all-queries.json
 ```
 
 `bench/reader.mjs` needs the reader built in `../reduck-sqlite/reader`
