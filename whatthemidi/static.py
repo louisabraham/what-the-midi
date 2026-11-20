@@ -111,15 +111,22 @@ class Uploader:
         try:
             rel = path.relative_to(self.out).as_posix()
             size = path.stat().st_size
-            for attempt in range(5):
+            attempt = 0
+            while True:
                 r = subprocess.run(["aws", "s3", "cp", "--only-show-errors", "--no-progress", str(path),
                                     f"{self.url}/{rel}"], capture_output=True, text=True, check=False)
                 if r.returncode == 0:
                     break
-                self.log(f"  upload {rel}: {r.stderr.strip()[-300:]} (attempt {attempt + 1})", flush=True)
-                time.sleep(10 * (attempt + 1))
-            else:
-                raise RuntimeError(f"upload of {rel} failed")
+                attempt += 1
+                error = r.stderr.strip()[-300:]
+                # an expired login (AWS SSO): wait until someone logs in again
+                login = any(w in error.lower() for w in ("expired", "sso", "credentials", "token"))
+                if not login and attempt >= 5:
+                    raise RuntimeError(f"upload of {rel} failed: {error}")
+                if not login or attempt % 30 == 1:
+                    self.log(f"  upload {rel}: {error} (attempt {attempt}"
+                             f"{'; waiting for a new login' if login else ''})", flush=True)
+                time.sleep(60 if login else 10 * attempt)
             if not keep:
                 self.sizes[rel] = size
                 path.unlink()
