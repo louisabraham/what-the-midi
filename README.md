@@ -54,6 +54,7 @@ file, and the record of a file (name, metadata, notes, ticks, tempo).
 ```sh
 uv run what-the-midi static data/db data/static       # 4 modes; --modes exact to build one at a time
 uv run what-the-midi serve-static data/static         # a local copy, port 8766 (or: aws s3 sync to a bucket)
+uv run what-the-midi static data/db data/static --upload s3://<bucket>/static/v2/all   # sends and deletes each part: less disk
 uv run what-the-midi sqlite data/db data/sqlite --name what-the-midi-dev
 sqlite-convert -db data/sqlite/what-the-midi-dev-exact.sqlite -to file://$PWD/data/sqlite-store -id what-the-midi-dev-exact -preset reader
 uv run what-the-midi serve-static data/sqlite-store --port 8768

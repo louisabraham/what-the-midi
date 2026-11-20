@@ -43,6 +43,9 @@ def main(argv=None):
     p.add_argument("--key-min", type=int, default=0, help="values of each key, at least")
     p.add_argument("--part-mib", type=int, default=256,
                    help="size of the files, at most (default 256: a CDN caches them; maximum 4096)")
+    p.add_argument("--upload", default=None, metavar="URL",
+                   help="s3://bucket/prefix: send each file when it is complete, then delete it (aws CLI)")
+    p.add_argument("--jobs", type=int, default=4, help="parallel uploads")
 
     p = sub.add_parser("sqlite", help="write the SQLite databases of the web app (one per mode, one of files)")
     p.add_argument("db_dir")
@@ -108,7 +111,8 @@ def main(argv=None):
         from .static import build
 
         stats = build(args.db_dir, args.out_dir, modes=args.modes or MODES, leaf=args.leaf, fanout=args.fanout,
-                      root_max=args.root_max, key_min=args.key_min, part_bytes=args.part_mib << 20)
+                      root_max=args.root_max, key_min=args.key_min, part_bytes=args.part_mib << 20,
+                      upload=args.upload, jobs=args.jobs)
         print(json.dumps(stats, indent=1))
 
     elif args.command == "sqlite":

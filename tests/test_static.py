@@ -147,3 +147,32 @@ def test_varints():
         out.append(v)
         o += n
     assert out == values.tolist()
+
+
+def test_upload_sends_the_same_files(tmp_path, db_dir, monkeypatch):
+    """build(upload=...) sends every file of a normal build and deletes the
+    parts; the copies on the bucket are the same bytes."""
+    local, out, bucket = tmp_path / "local", tmp_path / "out", tmp_path / "bucket"
+    build(db_dir, local, leaf=8, fanout=4, part_bytes=256, progress=False)
+    real_run = subprocess.run
+
+    def fake_cp(cmd, **kw):
+        if cmd[:3] != ["aws", "s3", "cp"]:
+            return real_run(cmd, **kw)
+        dest = bucket / cmd[-1].removeprefix("s3://b/x/")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cmd[-2], dest)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(static.subprocess, "run", fake_cp)
+    stats = build(db_dir, out, leaf=8, fanout=4, part_bytes=256, progress=False, upload="s3://b/x/")
+
+    def files(d):
+        return {f.relative_to(d).as_posix(): f.read_bytes() for f in d.rglob("*") if f.is_file()}
+
+    sent, kept = files(bucket), files(out)
+    assert set(kept) == {"manifest.json", "build.json"}
+    want = files(local)
+    assert set(sent) == set(want)
+    assert all(sent[k] == want[k] for k in want if k != "build.json")
+    assert stats["total_bytes"] == json.loads(want["build.json"])["total_bytes"]

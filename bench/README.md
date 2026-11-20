@@ -22,6 +22,9 @@ suffix array of the full collection (27.8 GB) answers a new visitor's first
 search in 177 ms, against 486 ms for FTS5 with the reduck-sqlite reader
 (520 ms with the fzstd of a browser), with 14 times fewer bytes.
 
+**With a server on Cloudflare** (D1 and a Worker): 43 ms for a search once
+warm, 117 to 145 ms for a new visitor, $5.80 per month up to 8.4 M searches.
+
 ## Method
 
 - **Tokens:** each melody is one row of a contentless FTS5 table
@@ -449,6 +452,81 @@ p90 224 ms, max 383 ms on S3; 27 ms, 38 ms and 113 ms in the model of
 - The upload is about 15.5 GB of requests and 50 min of SQLite time,
   with pauses for `LOCAL_STORAGE_LIMIT`: about 1.5 to 2 hours.
 
+## Cloudflare D1: the FTS5 database behind a Worker
+
+The FTS5 database of the old page (`data/demo-all.sqlite`: exact mode,
+4.19 M melodies, 1.74 G notes) in one D1 database, and a Worker that
+searches it (`d1/worker/src/index.js`). Measured on 20 November 2026,
+from Paris: the Worker ran in CDG, the D1 primary in AMS.
+
+**Result:** a search with one round trip to D1 (`&mode=one`: the first
+10 files and their rows in one `db.batch`) takes 43 ms once warm, and
+117 to 145 ms for a new visitor. This is faster than the 2 backends with
+no server, but it costs a server: the $5 per month of Workers Paid.
+
+| | 1st search, new visitor: median (p90) | 2nd search | Warm: median / p90 / max | D1 SQL time: median / p90 / max |
+|---|---|---|---|---|
+| D1, 3 steps as the old page | 133 (175) ms | 104 ms | 91 / 105 / 165 ms | 2.5 / 14 / 71 ms |
+| D1, one batch (`mode=one`) | 117 to 145 (150 to 175) ms | 66 to 77 ms | 43 / 54 / 114 ms | 0.9 / 3.9 / 69 ms |
+| reduck-sqlite reader on S3 | 486 to 520 (840 to 980) ms | 212 to 231 ms | | |
+| Static suffix array on S3 | 177 ms | 125 ms | | |
+
+- After 10 min with no request, the first search took 221 ms (3 steps)
+  and 232 ms (one batch).
+- 0 errors in about 2,000 requests.
+- Read replicas: on, but after 17 min D1 still answered all the requests
+  from the primary. The Sessions API did not change the time (72 against
+  73 ms).
+- A Worker placed next to D1 (`placement` hint `azure:westeurope`): 83 ms
+  warm instead of 91, but 170 ms for the 1st search instead of 133.
+
+**Cost per month** (`d1/cost.py`, with the measured rows read per search;
+prices of 20 November 2026):
+
+| Searches per month | 3 steps | One batch |
+|---|---|---|
+| 1 k | $5.80 | $5.80 |
+| 100 k | $5.80 | $5.80 |
+| 1 M | $32.27 | $5.80 |
+
+- $5.80 = $5 of Workers Paid (for the account: the other Workers use it
+  too) + $0.80 of storage (6.07 GB; 5 GB included, then $0.75 per GB).
+- D1 counts the rows that FTS5 gives back: 51,472 per search with 3
+  steps (94 % in step 1, one count per token, which only the page
+  needs), 2,963 with one batch. With one batch, the 25 B rows included
+  are enough for 8.4 M searches per month.
+- Requests (10 M included) and CPU (1.6 ms median per request; 30 M ms
+  included) cost nothing at these numbers.
+- The new collection in 4 modes would be about 43 GB (scaled from the
+  Lakh databases of `sqlite_export.py`): about $34 per month, in 6
+  databases, because the octave modes are larger than the 10 GB of a
+  D1 database.
+
+**The import (1 h 45 min):**
+
+1. D1 does not let a client write the FTS5 shadow tables (`m_data`,
+   `m_idx`: "may not be modified"), with `/query` or with an import. So
+   D1 builds the FTS5 index again from the documents.
+2. `files`: a SQL file of 327 MB, `wrangler d1 execute --file`: 58 s.
+3. FTS5 (`d1/load_fts.py`): 1,100 batches of pitches (gzip) to a route of
+   the Worker, which makes the tokens and runs one `INSERT … SELECT FROM
+   json_each(?)` per batch: 79 min. One statement per batch, because a
+   `db.batch` runs each statement in a savepoint and FTS5 then writes one
+   segment per statement.
+4. Merge to 1 segment with `('merge', -N)` steps of about 45,000 pages:
+   6.3 min. The result is 6.07 GB, as the local file.
+
+**Problems found:**
+
+- D1 binds the JSON numbers as REAL: FTS5 then ignores `rowid = ?` and
+  rejects `('automerge', ?)`. 19 batches (41,730 rows) were lost this
+  way and loaded again. Write integers in the SQL text.
+- A value is at most 8,388,640 bytes: 10 melodies (more than 932,000
+  notes) are cut, and 2 of the 190 queries find 1 file fewer.
+- `hashsize` of 64 MB gave `SQLITE_NOMEM`; 16 MB works.
+- "D1 DB is overloaded" came 25 times during the load and the merge; a
+  pause of 2 s between batches stopped most of them.
+
 ## Commands
 
 ```sh
@@ -486,6 +564,18 @@ node bench/cold.mjs --s3 <bucket> --region eu-west-3 --db all-f16 --range-gets -
 uv run demo/sqlite-s3/build_db.py data/db-all data/demo-all.sqlite   # 35 min
 sqlite-convert -db data/demo-all.sqlite -to s3://<bucket> -region eu-west-3 -id what-the-midi-all -preset reader -optimize=false
 node bench/cold.mjs --base https://<bucket>.s3.eu-west-3.amazonaws.com --db what-the-midi-all --range-gets --warm-tokens [--zstd native] --queries data/bench/all-queries.json
+```
+
+Cloudflare D1 (`d1/`; the Worker is deployed with `WRITES = true` and the
+secret `LOAD_KEY` for the import, then again without them). The scripts
+read the old `data/db-all` and `data/demo-all.sqlite` (exact mode, one
+melody per file):
+
+```sh
+cd bench/d1/worker && npx wrangler d1 create what-the-midi-all && npx wrangler deploy
+D1_URL=https://<worker> LOAD_KEY=... uv run --no-project --with numpy python3 bench/d1/load_fts.py   # 79 min
+D1_URL=https://<worker> node bench/d1/bench.mjs --mode one --out bench/d1/results/bench-one.json
+python3 bench/d1/cost.py bench/d1/results/bench-one.json 6.07
 ```
 
 `bench/reader.mjs` needs the reader built in `../reduck-sqlite/reader`

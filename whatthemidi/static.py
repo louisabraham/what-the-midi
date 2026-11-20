@@ -63,8 +63,11 @@ The summaries are the ones of whatthemidi/summary.py, which the server uses.
 import json
 import resource
 import struct
+import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -81,11 +84,66 @@ DEFAULT_PART = 256 << 20  # a CDN caches objects of up to 512 MB (Cloudflare)
 DOC_BYTES = 16
 
 
+class Uploader:
+    """Copies each finished file to a bucket (`aws s3 cp`, so AWS_PROFILE and
+    the other settings of the AWS CLI apply), then deletes it: the static
+    index of the whole collection does not fit on the disk. At most `pending`
+    files wait for the upload: then the build waits too."""
+
+    def __init__(self, out: Path, url: str, jobs: int = 4, pending: int = 16, log=print):
+        self.out, self.url, self.log = Path(out), url.rstrip("/"), log
+        self.pool = ThreadPoolExecutor(jobs)
+        self.slots = threading.BoundedSemaphore(pending)
+        self.futures = []
+        self.sizes: dict[str, int] = {}  # the files sent and deleted
+        self.sent = 0
+
+    def copy(self, path: Path, keep=False):
+        """Sends path (in out); deletes it after, unless keep."""
+        self.slots.acquire()
+        done = [f for f in self.futures if f.done()]
+        for f in done:
+            f.result()  # raises the error of a failed upload
+        self.futures = [f for f in self.futures if f not in done]
+        self.futures.append(self.pool.submit(self._send, Path(path), keep))
+
+    def _send(self, path: Path, keep: bool):
+        try:
+            rel = path.relative_to(self.out).as_posix()
+            size = path.stat().st_size
+            for attempt in range(5):
+                r = subprocess.run(["aws", "s3", "cp", "--only-show-errors", "--no-progress", str(path),
+                                    f"{self.url}/{rel}"], capture_output=True, text=True, check=False)
+                if r.returncode == 0:
+                    break
+                self.log(f"  upload {rel}: {r.stderr.strip()[-300:]} (attempt {attempt + 1})", flush=True)
+                time.sleep(10 * (attempt + 1))
+            else:
+                raise RuntimeError(f"upload of {rel} failed")
+            if not keep:
+                self.sizes[rel] = size
+                path.unlink()
+            self.sent += size
+        finally:
+            self.slots.release()
+
+    def wait(self):
+        for f in self.futures:
+            f.result()
+        self.futures = []
+
+
+def finished(sink, path):
+    """A file of the index is complete."""
+    if sink:
+        sink.copy(path)
+
+
 class PartWriter:
     """Writes blobs one after the other in files of at most part_bytes."""
 
-    def __init__(self, out: Path, name: str, part_bytes: int):
-        self.out, self.name, self.part_bytes = out, name, part_bytes
+    def __init__(self, out: Path, name: str, part_bytes: int, sink=None):
+        self.out, self.name, self.part_bytes, self.sink = out, name, part_bytes, sink
         self.parts: list[str] = []
         self.file = None
         self.size = 0
@@ -101,6 +159,7 @@ class PartWriter:
     def _next(self):
         if self.file:
             self.file.close()
+            finished(self.sink, self.out / self.parts[-1])
         self.parts.append(f"{self.name}-{len(self.parts):05d}.bin")
         (self.out / self.parts[-1]).parent.mkdir(parents=True, exist_ok=True)
         self.file = open(self.out / self.parts[-1], "wb")
@@ -109,10 +168,12 @@ class PartWriter:
     def close(self) -> list[str]:
         if self.file:
             self.file.close()
+            finished(self.sink, self.out / self.parts[-1])
+            self.file = None
         return self.parts
 
 
-def write_array(out: Path, name: str, data: np.ndarray, part_bytes: int, unit: int = 1) -> list[str]:
+def write_array(out: Path, name: str, data: np.ndarray, part_bytes: int, unit: int = 1, sink=None) -> list[str]:
     """data in parts of part_bytes (a multiple of unit bytes)."""
     raw = np.ascontiguousarray(data).view(np.uint8).ravel()
     step = part_bytes // unit * unit
@@ -121,6 +182,7 @@ def write_array(out: Path, name: str, data: np.ndarray, part_bytes: int, unit: i
         parts.append(f"{name}-{k:05d}.bin")
         with open(out / parts[-1], "wb") as f:
             f.write(memoryview(raw[s : s + step]))
+        finished(sink, out / parts[-1])
     return parts
 
 
@@ -246,8 +308,8 @@ class StreamWriter:
     """One stream of bytes in files of exactly part_bytes (the last one shorter):
     a blob can go on in the next file, and the reader joins the 2 range GETs."""
 
-    def __init__(self, out: Path, name: str, part_bytes: int):
-        self.out, self.name, self.part_bytes = out, name, part_bytes
+    def __init__(self, out: Path, name: str, part_bytes: int, sink=None):
+        self.out, self.name, self.part_bytes, self.sink = out, name, part_bytes, sink
         self.parts: list[str] = []
         self.file, self.size, self.total = None, 0, 0
 
@@ -259,6 +321,7 @@ class StreamWriter:
             if self.file is None or self.size == self.part_bytes:
                 if self.file:
                     self.file.close()
+                    finished(self.sink, self.out / self.parts[-1])
                 self.parts.append(f"{self.name}-{len(self.parts):05d}.bin")
                 self.file = open(self.out / self.parts[-1], "wb")
                 self.size = 0
@@ -272,6 +335,8 @@ class StreamWriter:
     def close(self) -> list[str]:
         if self.file:
             self.file.close()
+            finished(self.sink, self.out / self.parts[-1])
+            self.file = None
         return self.parts
 
 
@@ -331,10 +396,10 @@ def iter_records(src, sources: list, log=print, chunk=1 << 16):
         log(f"  records of {d.name}: {len(names):,} files", flush=True)
 
 
-def write_files(src, out: Path, part_bytes: int, log=print) -> dict:
+def write_files(src, out: Path, part_bytes: int, log=print, sink=None) -> dict:
     """docs and records of all the files of src."""
     sources, docs = [], []
-    writer = StreamWriter(out, "records", part_bytes)
+    writer = StreamWriter(out, "records", part_bytes, sink)
     for _, start, family, data in iter_records(src, sources, log):
         docs.append((start, family, writer.write(data)))
     record_parts = writer.close()
@@ -346,12 +411,13 @@ def write_files(src, out: Path, part_bytes: int, log=print) -> dict:
         "files": len(docs),
         "sources": sources,
         "docs": {"bytes": DOC_BYTES, "part_bytes": part_bytes // DOC_BYTES * DOC_BYTES,
-                 "parts": write_array(out, "docs", table, part_bytes, DOC_BYTES)},
+                 "parts": write_array(out, "docs", table, part_bytes, DOC_BYTES, sink)},
         "records": {"part_bytes": part_bytes, "parts": record_parts},
     }
 
 
-def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_bytes, k, log, step) -> dict:
+def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_bytes, k, log, step,
+               sink=None) -> dict:
     """The tree of one mode in out/<mode>/."""
     buf, sa, doc_starts = load_source(src, mode)
     n = len(sa)
@@ -382,7 +448,7 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
     c[::leaf] = 0
     assert (c <= d).all()
     lens = d - c
-    writer = PartWriter(out, f"{mode}/L0", part_bytes)
+    writer = PartWriter(out, f"{mode}/L0", part_bytes, sink)
     nodes = []  # (part, offset, size, first rank) of each node of the current level
     group = leaf * max(1, (1 << 22) // leaf)
     for g in range(0, n, group):
@@ -412,7 +478,7 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
         sums = summaries(first, hist)
         if len(nodes) <= root_max:
             break
-        writer = PartWriter(out, f"{mode}/L{len(levels)}", part_bytes)
+        writer = PartWriter(out, f"{mode}/L{len(levels)}", part_bytes, sink)
         upper = []
         for s in range(0, len(nodes), fanout):
             data = internal_node(s, nodes[s : s + fanout], text, sa, d, sums[s : s + fanout])
@@ -422,24 +488,31 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
         first, hist = group_first(first, fanout, k), group_hist(hist, fanout)
     (out / mode).mkdir(parents=True, exist_ok=True)
     (out / mode / "root.bin").write_bytes(internal_node(0, nodes, text, sa, d, sums))
+    finished(sink, out / mode / "root.bin")
     step(f"{mode}: internal nodes")
     return {"notes": n, "levels": levels, "root": f"{mode}/root.bin",
             "key_values_per_rank": round(float(lens.mean()), 2)}
 
 
 def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0,
-          part_bytes=DEFAULT_PART, k=K, progress=True):
+          part_bytes=DEFAULT_PART, k=K, progress=True, upload=None, jobs=4):
     """Writes the static index of the modes of the index in src (one part
     or several) to out. The text, docs and records are written with the
     first mode; the manifest lists the modes built so far, so the modes of a
     large collection can be built (and uploaded) one at a time. The root
     holds at most root_max children (default: fanout); levels are added
-    until it does."""
+    until it does.
+
+    upload: a bucket URL (s3://bucket/prefix). Each file goes there when it
+    is complete and is then deleted; out keeps manifest.json and build.json,
+    which are sent too. The manifest is sent after the files of each mode, so
+    a reader never sees a mode with missing files."""
     src, out = Path(src), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     root_max = root_max or fanout
     part_bytes = min(part_bytes, MAX_PART)
     log = print if progress else (lambda *a, **k: None)
+    sink = Uploader(out, upload, jobs, log=log) if upload else None
     started = time.time()
     times = {}
 
@@ -456,20 +529,27 @@ def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0
     if manifest is None or manifest.get("version") != VERSION:
         buf, _, doc_starts = load_source(src, "exact", sa=False)
         n = int(doc_starts[-1])
-        files = write_files(src, out, part_bytes, log)
+        files = write_files(src, out, part_bytes, log, sink)
         manifest = {
             "format": FORMAT, "version": VERSION, "cap": CAP, "k": k, "leaf": leaf, "fanout": fanout,
             "key_min": key_min, "notes": n, "files": files["files"], "sources": files["sources"],
-            "text": {"part_bytes": part_bytes, "parts": write_array(out, "text", buf[:n], part_bytes)},
+            "text": {"part_bytes": part_bytes, "parts": write_array(out, "text", buf[:n], part_bytes, sink=sink)},
             "docs": files["docs"], "records": files["records"], "modes": {},
         }
         del buf
         step("text, docs and records")
     for mode in modes:
         manifest["modes"][mode] = build_mode(src, out, mode, leaf, fanout, root_max, key_min,
-                                             part_bytes, k, log, step)
+                                             part_bytes, k, log, step, sink)
         path.write_text(json.dumps(manifest, indent=1))
+        if sink:
+            sink.wait()
+            sink.copy(path, keep=True)
+            sink.wait()
+            step(f"{mode}: upload ({sink.sent / 1e9:.1f} GB sent)")
     sizes = {str(f.relative_to(out)): f.stat().st_size for f in out.rglob("*") if f.is_file()}
+    if sink:
+        sizes.update(sink.sizes)
     stats = {
         "notes": manifest["notes"],
         "files": manifest["files"],
@@ -481,6 +561,9 @@ def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0
         "steps": times,
     }
     (out / "build.json").write_text(json.dumps(stats, indent=1))
+    if sink:
+        sink.copy(out / "build.json", keep=True)
+        sink.wait()
     return stats
 
 
