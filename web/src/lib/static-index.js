@@ -23,6 +23,20 @@ const SEP = 255;
 const FORMAT = 'what-the-midi-static';
 const VERSION = 2;
 
+/**
+ * fetch for range GETs: a response shorter than its Range is fetched again
+ * with no cache (a browser cache can join cached and new pieces of an
+ * object wrongly). For stores that take a fetch, as the reduck-sqlite reader.
+ */
+export async function rangeSafeFetch(url, init = {}) {
+  const res = await fetch(url, init);
+  const range = /bytes=(\d+)-(\d+)/.exec(new Headers(init.headers).get('Range') ?? '');
+  if (!range || res.status !== 206) return res;
+  const b = new Uint8Array(await res.arrayBuffer());
+  if (b.length >= Number(range[2]) - Number(range[1]) + 1) return new Response(b, { status: 206, headers: res.headers });
+  return fetch(url, { ...init, cache: 'no-store' });
+}
+
 /** GETs <base>/<key>: a public bucket, a CDN, a static server. */
 export function httpStore(base, { headers = {}, fetch: f = (...a) => globalThis.fetch(...a) } = {}) {
   base = base.replace(/\/+$/, '');
@@ -35,9 +49,14 @@ export function httpStore(base, { headers = {}, fetch: f = (...a) => globalThis.
       return body(await f(`${base}/${key}`, { headers }), key);
     },
     async getRange(key, off, n) {
-      const res = await f(`${base}/${key}`, { headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } });
-      const b = await body(res, key);
-      return res.status === 206 ? b : b.subarray(off, off + n); // a server that ignores Range
+      const get = async (init) => {
+        const res = await f(`${base}/${key}`, { ...init, headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } });
+        const b = await body(res, key);
+        return res.status === 206 ? b : b.subarray(off, off + n); // a server that ignores Range
+      };
+      const b = await get({});
+      // a browser cache can join cached and new pieces of an object wrongly: GET it again
+      return b.length < n ? get({ cache: 'no-store' }) : b;
     },
   };
 }
@@ -100,8 +119,8 @@ function leafNode(b, first) {
   const n = u32(b, 0, 1)[0];
   const pos = u32(b, 4, n);
   let o = 4 + 4 * n;
-  const ids = new Uint32Array(n);
-  for (let i = 0; i < n; i++, o += 3) ids[i] = b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+  const ids = u32(b, o, n);
+  o += 4 * n;
   const c = b.subarray(o, o + n);
   const len = b.subarray(o + n, o + 2 * n);
   const dup = b.subarray(o + 2 * n, o + 3 * n);
@@ -392,9 +411,14 @@ export function parseRecord(b, id, family, sources) {
   const nameLen = v.getUint16(o, true);
   const name = dec.decode(b.subarray(o + 2, o + 2 + nameLen));
   o += 2 + nameLen;
-  const titleLen = v.getUint16(o, true);
-  const title = titleLen === 65535 ? null : dec.decode(b.subarray(o + 2, o + 2 + titleLen));
-  o += 2 + (titleLen === 65535 ? 0 : titleLen);
+  const text = () => {
+    const n = v.getUint16(o, true);
+    const out = n === 65535 ? null : dec.decode(b.subarray(o + 2, o + 2 + n));
+    o += 2 + (n === 65535 ? 0 : n);
+    return out;
+  };
+  const title = text();
+  const label = text();
   const t = v.getUint16(o, true);
   o += 2;
   const tempo = { ticks: [], mspq: [] };
@@ -409,7 +433,7 @@ export function parseRecord(b, id, family, sources) {
   const at = { o };
   for (let i = 0, tick = 0; i < n; i++) ticks[i] = tick += varint(b, at);
   return {
-    id, name, title, source: source === 65535 ? null : sources[source], copies, versions, family, ppq,
+    id, name, title, label, source: source === 65535 ? null : sources[source], copies, versions, family, ppq,
     pitches: [...pitches], ticks, tempo,
   };
 }

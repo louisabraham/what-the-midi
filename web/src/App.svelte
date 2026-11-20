@@ -70,12 +70,22 @@
       const notes = parseQuery(q);
       const { backend } = await backendOf(id);
       const before = { ...backend.stats };
-      const result = await search(backend, { notes, octave, transpose });
+      const count = (r) => ({
+        ...r,
+        requests: (backend.stats.requests ?? 0) - (before.requests ?? 0),
+        bytes: (backend.stats.bytes ?? 0) - (before.bytes ?? 0),
+      });
+      // the exact results first; the approximate ones (more GETs) after them
+      const result = await search(backend, { notes, octave, transpose, approximate: 'later' });
       if (rid !== requestId) return;
-      result.requests = (backend.stats.requests ?? 0) - (before.requests ?? 0);
-      result.bytes = (backend.stats.bytes ?? 0) - (before.bytes ?? 0);
-      data = result;
+      data = { ...count(result), pending: !!result.more };
       error = null;
+      loading = false;
+      if (result.more) {
+        const full = await result.more();
+        if (rid !== requestId) return;
+        data = count(full);
+      }
     } catch (e) {
       if (rid !== requestId) return;
       error = e;
@@ -177,6 +187,9 @@
           · {Math.round(data.elapsed_ms)} ms {#if data.requests}· {data.requests} {data.requests === 1 ? 'request' : 'requests'}, {size(data.bytes)}{/if}
           {#if data.files_total > data.results.length}· the {data.results.length} most copied{/if}
           {#if data.files_approximate}· {fmt(data.files_approximate)} approximate{/if}
+          {#if data.pending}· looking for approximate matches…{/if}
+        {:else if data.pending}
+          No exact match · looking for approximate matches…
         {:else if data.files_approximate}
           No exact match · {fmt(data.files_approximate)} approximate {data.files_approximate === 1 ? 'match' : 'matches'}
           (extra notes between your notes, or notes not found)

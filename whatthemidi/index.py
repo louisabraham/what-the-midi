@@ -29,7 +29,7 @@ from pydivsufsort import divsufsort, sa_search
 from tqdm import tqdm
 
 from . import approx
-from .midi import is_title, parse_midi, ticks_to_seconds
+from .midi import is_title, parse_voices, ticks_to_seconds
 from .summary import Finder
 
 MODES = ("exact", "octave", "transpose", "transpose_octave")
@@ -93,30 +93,33 @@ def find_midi_files(root):
 def _parse_worker(item):
     name, path = item
     try:
-        return name, parse_midi(path), None
+        return name, parse_voices(path, min_notes=1), None
     except Exception as e:  # broken files are common in large collections
         return name, None, f"{type(e).__name__}: {e}"
 
 
 def build(midi_dir, db_dir, jobs=None, progress=True):
-    """Parses all the MIDI files under midi_dir and writes the index to db_dir."""
+    """Parses all the MIDI files under midi_dir and writes the index to
+    db_dir: one entry per voice of each file (midi.parse_voices), in the
+    order of the file names."""
     started = time.time()
     files = sorted(find_midi_files(midi_dir))
-    melodies, failed = {}, {}
+    voices, failed = {}, {}
     with Pool(jobs) as pool:
         results = pool.imap_unordered(_parse_worker, files, chunksize=16)
-        for name, melody, error in tqdm(
+        for name, found, error in tqdm(
             results, total=len(files), unit="file", disable=not progress
         ):
-            if melody is None:
+            if found is None:
                 failed[name] = error
-            elif len(melody):
-                melodies[name] = melody
-    names = sorted(melodies)
+            elif found:
+                voices[name] = found
+    entries = [(name, v) for name in sorted(voices) for v in voices[name]]
     meta = write_index(
         db_dir,
-        names,
-        (melodies.pop(n) for n in names),
+        [name for name, _ in entries],
+        (v.melody for _, v in entries),
+        labels=[v.label for _, v in entries],
         progress=progress,
         extra_meta={"failed": len(failed), "parse_seconds": round(time.time() - started, 1)},
     )
@@ -126,7 +129,7 @@ def build(midi_dir, db_dir, jobs=None, progress=True):
 
 def write_index(db_dir, names, melodies, sources=None, doc_sources=None,
                 doc_copies=None, titles=None, doc_versions=None, extra_meta=None,
-                progress=True):
+                progress=True, labels=None):
     """Writes the index of the melodies (an iterable of Melody, in the
     order of names) to db_dir.
 
@@ -190,6 +193,8 @@ def write_index(db_dir, names, melodies, sources=None, doc_sources=None,
         (tmp / "titles.json").write_text(json.dumps(list(titles), ensure_ascii=False))
     if doc_versions is not None:
         np.save(tmp / "doc_versions.npy", np.asarray(doc_versions, dtype=np.uint32))
+    if labels is not None:
+        (tmp / "labels.json").write_text(json.dumps(list(labels), ensure_ascii=False))
     meta = {
         "version": FORMAT_VERSION,
         "files": len(names),
@@ -253,6 +258,7 @@ class Database:
         if (db_dir / "titles.json").exists():
             self.titles = json.loads((db_dir / "titles.json").read_text())
         self.families = np.load(db_dir / "doc_family.npy") if (db_dir / "doc_family.npy").exists() else None
+        self.labels = json.loads((db_dir / "labels.json").read_text()) if (db_dir / "labels.json").exists() else None
         self.dir, self.id_offset, self._finders = db_dir, 0, {}
 
     # ------------------------------------------------ primitives of the web app (web/src/lib/search)
@@ -297,6 +303,7 @@ class Database:
             "id": doc + self.id_offset,
             "name": self.names[doc],
             "title": title if is_title(title) else None,
+            "label": self.labels[doc] if self.labels else None,
             "source": self.source(doc),
             "copies": int(self.copies[doc]) if self.copies is not None else 1,
             "versions": int(self.versions[doc]) if self.versions is not None else 1,

@@ -29,6 +29,7 @@ collections.
 | `metadata.py` | Titles and artists from the GigaMIDI CSV                                         |
 | `neardup.py`  | Groups the almost identical melodies                                             |
 | `build.py`    | Builds the index from the stored melodies                                        |
+| `families.py` | Groups the files of an index in families, for the search results                 |
 | `evaluate.py` | Searches 10 known tunes and prints the rank of the right piece                   |
 | `run.py`      | Command line                                                                     |
 
@@ -70,6 +71,31 @@ result cards show this title too.
 The index stores the number of files with each melody (its copies). When 2 files have the same number of matches, the file with
 more copies comes first: a melody found in many files is probably a
 well-known song.
+
+## Families
+
+```sh
+uv run collect/run.py families data/db-all   # writes doc_family.npy in each part
+```
+
+The index still has files that are the same piece: transposed copies,
+excerpts, copies with repeated notes, and near copies that the LSH of
+`neardup.py` missed. In the top 50 results of 20 common queries, 707 of
+934 rows repeated an earlier row. `families.py` gives each file a family:
+the file id of its first file (the index is in rank order). The search
+shows one row per family.
+
+Two files are in the same family when they are near copies (the rule of
+`neardup.py` on pitches, on intervals, or on intervals without repeated
+notes, with an LSH of 32 bands of 2 bins), when they have the same
+interval sequence, or when one is an excerpt of the other: 80 % of its
+8-note windows (any key) are in a file at most 8 times longer. The
+excerpts are found with the suffix array of the "transpose" mode.
+Families form around leaders, without chains, and an excerpt joins its
+container but a container never joins its excerpt. On the full index
+(4.19 M files): about 5 min with 16 processes, 30 GB of RAM, 15 % of
+the files grouped. In the top 50 rows, the copies of the same melody go
+from 334 to 59.
 
 ## Results (November 2026)
 

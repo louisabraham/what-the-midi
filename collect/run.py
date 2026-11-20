@@ -8,6 +8,7 @@
     uv run collect/run.py metadata                    # titles from GigaMIDI (by MD5)
     uv run collect/run.py neardup                     # group near duplicates
     uv run collect/run.py build data/db-all
+    uv run collect/run.py families data/db-all       # family of each file (doc_family.npy)
 
 Sources are processed in the order of sources.SOURCES, whatever the order
 on the command line: the first source keeps the name of a melody.
@@ -59,6 +60,7 @@ def ordered(names):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=ROOT, help="data directory (default: %(default)s)")
+    parser.add_argument("--store", type=Path, default=None, help="the store (default: <data>/store)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="list the sources")
     for name in ("download", "ingest", "all"):
@@ -79,9 +81,12 @@ def main():
     p.add_argument("--only", nargs="*", help="only these sources")
     p.add_argument("--limit", type=int, default=None,
                    help="only the first files in rank order (a small index for development)")
+    p = sub.add_parser("families", help="group the files of an index in families (doc_family.npy)")
+    p.add_argument("db_dir", type=Path)
+    p.add_argument("-j", "--jobs", type=int, default=None)
     args = parser.parse_args()
 
-    archives, store = args.data / "archives", args.data / "store"
+    archives, store = args.data / "archives", args.store or args.data / "store"
 
     if args.command == "list":
         for s in SOURCES:
@@ -132,6 +137,10 @@ def main():
         from build import build
 
         print(json.dumps(build(store, args.db_dir, args.only, limit=args.limit), indent=1))
+    elif args.command == "families":
+        from families import group as group_families
+
+        print(json.dumps(group_families(args.db_dir, jobs=args.jobs), indent=1))
 
 
 if __name__ == "__main__":

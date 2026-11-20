@@ -25,7 +25,7 @@ export const FILES_CAP = 10_000; // files counted, at most (SQLite cannot count 
 export const CONTEXT = 8; // notes shown before and after a match
 export const MAX_POSITIONS = 10; // occurrence times listed per file
 export const SEED_FILES = 5_000; // approximate search: pieces in more files are not used
-export const CANDIDATES = 100; // approximate search: files aligned
+export const CANDIDATES = 50; // approximate search: files aligned (about 2 GETs each on a bucket)
 
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const nameOf = (p) => `${NAMES[p % 12]}${Math.floor(p / 12) - 1}`;
@@ -51,6 +51,7 @@ function card(record, positions, len, context, extra = {}) {
     doc: record.id,
     file: record.name,
     title: record.title,
+    label: record.label ?? null,
     source: record.source,
     copies: record.copies,
     versions: record.versions,
@@ -83,7 +84,7 @@ function check(notes, transpose) {
  * Searches notes (MIDI numbers). Returns the shape of /api/search of the
  * server: {query, files_total, files_exact, files_approximate, results}.
  */
-export async function search(backend, { notes, octave = false, transpose = false, limit = LIMIT, context = CONTEXT, approximate = true }) {
+export async function search(backend, { notes, octave = false, transpose = false, limit = LIMIT, context = CONTEXT, approximate = true, candidates = CANDIDATES }) {
   check(notes, transpose);
   const started = performance.now();
   const mode = modeName(octave, transpose);
@@ -101,20 +102,28 @@ export async function search(backend, { notes, octave = false, transpose = false
     if (!positions.length) throw new Error(`${backend.id}: file ${r.id} does not contain the query`);
     return { ...card(r, positions, notes.length, context, { similar: shown[i].similar }), ...contextOf(r, positions[0], notes.length, context) };
   });
-  let approx = 0;
-  if (approximate && found.files < limit && notes.length >= MIN_NOTES) {
-    const more = await approximateResults(backend, notes, mode, octave, transpose, new Set(found.ids), context);
-    approx = more.length;
-    results.push(...more.slice(0, limit - results.length));
-  }
-  return {
+  const out = {
     query: notes.map((midi) => ({ midi, name: nameOf(midi) })),
     files_total: Math.min(found.files, FILES_CAP),
     files_exact: found.files <= FILES_CAP,
-    files_approximate: approx,
+    files_approximate: 0,
     results,
     elapsed_ms: round(performance.now() - started, 1),
   };
+  if (!(approximate && found.files < limit && notes.length >= MIN_NOTES)) return out;
+  // approximate: 'later' returns the exact results now, and out.more() adds the others
+  const more = async () => {
+    const found2 = await approximateResults(backend, notes, mode, octave, transpose, new Set(found.ids), context, candidates);
+    out.files_approximate = found2.length;
+    out.results = [...results, ...found2.slice(0, limit - results.length)];
+    out.elapsed_ms = round(performance.now() - started, 1);
+    return out;
+  };
+  if (approximate === 'later') {
+    out.more = more;
+    return out;
+  }
+  return more();
 }
 
 /**
@@ -122,7 +131,7 @@ export async function search(backend, { notes, octave = false, transpose = false
  * the files with the rarest 4-note pieces of the query (the sum of
  * log(files / files with the piece)); then alignFile() on each melody.
  */
-async function approximateResults(backend, notes, mode, octave, transpose, exclude, context) {
+async function approximateResults(backend, notes, mode, octave, transpose, exclude, context, max = CANDIDATES) {
   const values = encode(notes, mode);
   const w = isTranspose(mode) ? 3 : 4; // values of 4 notes
   const seeds = new Map();
@@ -132,7 +141,7 @@ async function approximateResults(backend, notes, mode, octave, transpose, exclu
   for (const r of found) {
     for (const id of r.ids ?? []) if (!exclude.has(id)) weight.set(id, (weight.get(id) ?? 0) + Math.log(info.files / r.files));
   }
-  const candidates = [...weight].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, CANDIDATES).map(([id]) => id);
+  const candidates = [...weight].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, max).map(([id]) => id);
   if (!candidates.length) return [];
   const records = await backend.records(candidates);
   const out = [];

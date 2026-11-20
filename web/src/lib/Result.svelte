@@ -36,6 +36,7 @@
       <h3>{name.title}</h3>
       {#if result.title && result.title !== name.title}<p class="embedded" title="Title written in the MIDI file">“{result.title}”</p>{/if}
       <p>
+        {#if result.label}<span class="voice" title="The voice of the file that has the match: its track name, or its instrument">♪ {result.label}</span>{/if}
         {#if name.folder}{name.folder}{/if}
         {#if result.source}<span class="tag" title="Collection">{result.source}</span>{/if}
         {#if result.approximate}<span class="tag approx" title="Not an exact match: notes between the notes of the query, or notes of the query not found">≈ {[
@@ -96,6 +97,10 @@
   .name p.embedded {
     color: var(--text);
     font-style: italic;
+  }
+  .voice {
+    margin-right: 6px;
+    color: var(--text);
   }
   .tag {
     display: inline-block;

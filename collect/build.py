@@ -1,17 +1,19 @@
-"""Builds the search index from the melodies in data/store/melodies/.
+"""Builds the search index from the voices in data/store/melodies/.
 
-One index entry per group of melodies (see neardup.py; without
-store/neardup.npz, each melody is its own group):
+One index entry per distinct voice (ingest.py: the top line of a track of a
+file; the same line in several files is one entry). The near copies are not
+merged: families.py gives them a family id, and the search shows one
+result per family.
 
-- melody: the melody of the group with the most copies, then the longest
-- name: the best path among all the files of the group: not a checksum,
+- name: the best path among all the files with the voice: not a checksum,
   then a file name with words (see _is_cryptic), then the first source in
   sources.SOURCES, then the shortest. When all the paths are checksums,
   the name is the title.
 - title: the GigaMIDI metadata ("Artist - Title", found by MD5), else the
   title written in a file (its text events)
-- copies: the number of files of the group (a melody found in many files
-  is probably a well-known song); versions: the number of melodies
+- label: the name of the track of the voice in that file, else its instrument
+- copies: the number of files with the voice (a melody found in many files
+  is probably a well-known song)
 
 The files are written in rank order: copies desc, then versions desc, then
 name. A search returns the first files that match, so every backend (the
@@ -64,24 +66,24 @@ def _is_cryptic(path):
 
 
 def file_names(db):
-    """For each melody hash: its best (rank, source, path), its best
+    """For each voice hash: its best (rank, source, path, label), its best
     (rank, title), and its number of files."""
     priority = {s.name: i for i, s in enumerate(SOURCES)}
     best, title, copies = {}, {}, Counter()
     rows = db.execute("""
-        SELECT f.melody, f.source, f.path, f.title, m.title, m.artist
-        FROM files f LEFT JOIN metadata m ON m.md5 = f.md5 WHERE f.melody IS NOT NULL
+        SELECT v.hash, f.source, f.path, f.title, m.title, m.artist, v.label
+        FROM voices v JOIN files f ON f.md5 = v.md5 LEFT JOIN metadata m ON m.md5 = f.md5
         UNION ALL
-        SELECT f.melody, a.source, a.path, f.title, m.title, m.artist
-        FROM aliases a JOIN files f ON a.md5 = f.md5 LEFT JOIN metadata m ON m.md5 = f.md5
-        WHERE f.melody IS NOT NULL
+        SELECT v.hash, a.source, a.path, f.title, m.title, m.artist, v.label
+        FROM aliases a JOIN voices v ON v.md5 = a.md5 JOIN files f ON f.md5 = a.md5
+        LEFT JOIN metadata m ON m.md5 = f.md5
     """)
-    for key, source, path, file_title, meta_title, meta_artist in rows:
+    for key, source, path, file_title, meta_title, meta_artist, label in rows:
         copies[key] += 1
         p = priority.get(source, len(priority))
         rank = (_is_hash(path), _is_cryptic(path), p, len(path), path)
         if key not in best or rank < best[key][0]:
-            best[key] = (rank, source, path)
+            best[key] = (rank, source, path, label)
         candidates = []
         if meta_title:
             candidates.append(((0, p), display_title(meta_title, meta_artist)))
@@ -117,15 +119,6 @@ def load_shards(store: Path, sources):
                                            t_ticks[c:d], t_mspq[c:d])
 
 
-def load_groups(store: Path):
-    """{melody hash: group hash} from neardup.py, or {}."""
-    path = store / "neardup.npz"
-    if not path.exists():
-        return {}
-    with np.load(path) as z:
-        return dict(zip(z["keys"].tolist(), z["group"].tolist()))
-
-
 def rank_order(copies, versions, names):
     """File order of the index: copies desc, then versions desc, then name."""
     return sorted(range(len(names)), key=lambda i: (-copies[i], -versions[i], names[i]))
@@ -144,35 +137,27 @@ def build(store: Path, db_dir: Path, only=None, part_notes=PART_NOTES, limit=Non
     sources = [s.name for s in SOURCES if s.name in present and (not only or s.name in only)]
     print("sources:", ", ".join(sources))
     best, title, copies = file_names(connect(store))
-    groups = load_groups(store)
 
-    members = defaultdict(list)  # group -> [(key, Melody)]
+    names, titles, labels, doc_source, from_title, doc_copies, versions, melodies = [], [], [], [], [], [], [], []
+    n_melodies = 0
     for key, melody in load_shards(store, sources):
-        members[groups.get(key, key)].append((key, melody))
-    n_melodies = sum(map(len, members.values()))
-
-    names, titles, doc_source, from_title, doc_copies, versions, melodies = [], [], [], [], [], [], []
-    for group in members.values():
-        keys = [k for k, _ in group]
-        # the melody: most copies, then the longest
-        _, melody = max(group, key=lambda km: (copies[km[0]], len(km[1])))
-        rank, source, path = min(best[k] for k in keys)
-        t = min((title[k] for k in keys if k in title), default=(None, None))[1]
+        n_melodies += 1
+        rank, source, path, label = best[key]
+        t = title.get(key, (None, None))[1]
         use_title = bool(rank[0] and t)  # only checksum paths: the title is the name
         names.append(t.replace("/", "∕") if use_title else path)
         titles.append(t if is_title(t) else None)  # the rules may be newer than the ingestion
+        labels.append(label)
         doc_source.append(source)
         from_title.append(use_title)
-        doc_copies.append(sum(copies[k] for k in keys))
-        versions.append(len(keys))
+        doc_copies.append(copies[key])
+        versions.append(1)
         melodies.append(cut(melody))
-    del members
     order = rank_order(doc_copies, versions, names)[:limit]
-    names, titles, doc_source, from_title, doc_copies, versions, melodies = (
+    names, titles, labels, doc_source, from_title, doc_copies, versions, melodies = (
         [x[i] for i in order]
-        for x in (names, titles, doc_source, from_title, doc_copies, versions, melodies))
-    print(f"{n_melodies:,} melodies in {len(melodies):,} groups, "
-          f"{sum(map(len, melodies)):,} notes to index")
+        for x in (names, titles, labels, doc_source, from_title, doc_copies, versions, melodies))
+    print(f"{n_melodies:,} voices, {len(melodies):,} indexed, {sum(map(len, melodies)):,} notes")
 
     # names, without the top directory common to all the files of a source
     all_sources = sorted(set(doc_source), key=[s.name for s in SOURCES].index)
@@ -198,7 +183,7 @@ def build(store: Path, db_dir: Path, only=None, part_notes=PART_NOTES, limit=Non
 
     def part(path, a, b):
         return write_index(path, names[a:b], melodies[a:b], doc_sources=doc_sources[a:b],
-                           doc_copies=doc_copies[a:b], titles=titles[a:b],
+                           doc_copies=doc_copies[a:b], titles=titles[a:b], labels=labels[a:b],
                            doc_versions=versions[a:b], **extra)
 
     if len(bounds) == 2:

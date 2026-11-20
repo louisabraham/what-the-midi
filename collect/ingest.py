@@ -4,15 +4,16 @@ The files are read from the archives directly (zip, tar, nested zip), or
 from a temporary extraction for 7z archives. No MIDI file is written to
 the disk.
 
-Two duplicate checks, in this order:
+A file gives its voices (whatthemidi.midi.parse_voices_bytes: the top line
+of each track, no drums, no bass). Two duplicate checks, in this order:
 1. Same bytes (MD5 of the file): the file is not parsed again.
-2. Same melody (hash of the pitch sequence that the index stores): the
-   file adds nothing to the index. The first source in sources.SOURCES
-   keeps its name.
+2. Same voice (hash of its pitch sequence): the voice is in the store
+   already, from another file. The first source in sources.SOURCES keeps
+   its name.
 
-Results go to data/store/:
-    catalog.sqlite              one row per unique file and per melody
-    melodies/<source>-NNN.npz   melodies that the index will contain
+Results go to the store (data/store/):
+    catalog.sqlite              one row per unique file, per voice of a file, and per distinct voice
+    melodies/<source>-NNN.npz   the distinct voices, which the index will contain
 """
 
 import hashlib
@@ -33,9 +34,8 @@ import numpy as np
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from whatthemidi.midi import midi_title, parse_midi_bytes  # noqa: E402
+from whatthemidi.midi import midi_title, parse_voices_bytes  # noqa: E402
 
-MIN_NOTES = 8  # shorter melodies are not useful for a search
 BATCH = 2000  # files parsed in parallel at a time
 SHARD_NOTES = 50_000_000  # notes per melody shard file
 
@@ -43,11 +43,14 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
     md5 TEXT PRIMARY KEY,
     source TEXT, path TEXT, size INTEGER,
-    status TEXT,          -- ok, dup_melody, short, error
-    melody TEXT,          -- melody hash
-    notes INTEGER,
+    status TEXT,          -- ok, short (no voice of 8 notes), error
+    melody TEXT,          -- unused (the voices table)
+    notes INTEGER,        -- notes of its voices
     error TEXT,
     title TEXT            -- from the text events of the file
+);
+CREATE TABLE IF NOT EXISTS voices (  -- the voices of each file
+    md5 TEXT, hash TEXT, label TEXT, notes INTEGER
 );
 CREATE TABLE IF NOT EXISTS aliases (  -- other paths of the same bytes
     md5 TEXT, source TEXT, path TEXT
@@ -61,8 +64,11 @@ CREATE TABLE IF NOT EXISTS metadata (  -- titles from collection metadata (metad
 );
 CREATE TABLE IF NOT EXISTS sources (
     name TEXT PRIMARY KEY,
-    files INTEGER, dup_bytes INTEGER, dup_melody INTEGER, short INTEGER,
-    errors INTEGER, melodies INTEGER, notes INTEGER, seconds REAL
+    files INTEGER, dup_bytes INTEGER,
+    dup_melody INTEGER,   -- voices already in the store
+    short INTEGER, errors INTEGER,
+    melodies INTEGER,     -- new distinct voices
+    notes INTEGER, seconds REAL
 );
 """
 
@@ -141,10 +147,10 @@ def _parse(item):
     md5, data = item
     title = midi_title(data)
     try:
-        melody = parse_midi_bytes(data)
+        voices = parse_voices_bytes(data)
     except Exception as e:
         return md5, None, f"{type(e).__name__}: {e}"[:300], title
-    return md5, melody, None, title
+    return md5, voices, None, title
 
 
 def melody_hash(pitches: np.ndarray) -> str:
@@ -197,6 +203,7 @@ class ShardWriter:
 
 def forget(db, store: Path, source_name: str):
     """Removes a source from the store."""
+    db.execute("DELETE FROM voices WHERE md5 IN (SELECT md5 FROM files WHERE source = ?)", (source_name,))
     for table in ("files", "aliases", "melodies"):
         db.execute(f"DELETE FROM {table} WHERE source = ?", (source_name,))
     db.execute("DELETE FROM sources WHERE name = ?", (source_name,))
@@ -227,32 +234,35 @@ def ingest(source_name: str, paths, store: Path, jobs=None, max_notes=None):
         return None
 
     def handle(batch, pool):
-        rows, melody_rows = [], []
-        for md5, melody, error, title in pool.map(_parse, [(m, d) for m, _, d in batch], chunksize=16):
+        rows, melody_rows, voice_rows = [], [], []
+        for md5, voices, error, title in pool.map(_parse, [(m, d) for m, _, d in batch], chunksize=16):
             path, size = info[md5]
             if error:
                 stats["errors"] += 1
                 rows.append((md5, source_name, path, size, "error", None, None, error, title))
-            elif len(melody) < MIN_NOTES:
+                continue
+            if not voices:
                 stats["short"] += 1
-                rows.append((md5, source_name, path, size, "short", None, len(melody), None, title))
-            else:
-                key = melody_hash(melody.pitches)
+                rows.append((md5, source_name, path, size, "short", None, 0, None, title))
+                continue
+            for v in voices:
+                key = melody_hash(v.melody.pitches)
                 if key in seen_melody:
                     stats["dup_melody"] += 1
-                    status = "dup_melody"
                 else:
                     seen_melody.add(key)
-                    writer.add(key, path, melody)
-                    melody_rows.append((key, md5, source_name, path, len(melody), writer.name))
+                    writer.add(key, path, v.melody)
+                    melody_rows.append((key, md5, source_name, path, len(v.melody), writer.name))
                     stats["melodies"] += 1
-                    stats["notes"] += len(melody)
-                    status = "ok"
+                    stats["notes"] += len(v.melody)
                     if max_notes is not None and stats["notes"] >= max_notes:
                         stats["truncated"] = True
-                rows.append((md5, source_name, path, size, status, key, len(melody), None, title))
+                voice_rows.append((md5, key, v.label, len(v.melody)))
+            notes = sum(len(v.melody) for v in voices)
+            rows.append((md5, source_name, path, size, "ok", None, notes, None, title))
         db.executemany("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
         db.executemany("INSERT INTO melodies VALUES (?, ?, ?, ?, ?, ?)", melody_rows)
+        db.executemany("INSERT INTO voices VALUES (?, ?, ?, ?)", voice_rows)
         info.clear()
 
     info = {}
@@ -288,6 +298,8 @@ def ingest(source_name: str, paths, store: Path, jobs=None, max_notes=None):
         progress.close()
     writer.flush()
     db.executemany("INSERT INTO aliases VALUES (?, ?, ?)", aliases)
+    db.execute("CREATE INDEX IF NOT EXISTS voices_md5 ON voices (md5)")
+    db.execute("CREATE INDEX IF NOT EXISTS aliases_md5 ON aliases (md5)")
     db.execute(
         "INSERT INTO sources VALUES (:name, :files, :dup_bytes, :dup_melody, :short, :errors, :melodies, :notes, :seconds)",
         dict(stats, name=source_name, seconds=round(time.time() - started, 1)),

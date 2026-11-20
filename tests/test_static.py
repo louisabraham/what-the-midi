@@ -104,6 +104,7 @@ def check(src, out, melodies, tmp_path, k):
         assert rec["pitches"] == melodies[rec["name"]]
         assert len(rec["ticks"]) == len(rec["pitches"]) and rec["ticks"] == sorted(rec["ticks"])
         assert rec["ppq"] > 0 and rec["tempo"]["ticks"][0] == 0
+        assert rec["label"] == "melody"  # the track name (tests/conftest.py)
 
 
 @pytest.mark.parametrize("leaf, fanout, key_min, part_bytes, k", [

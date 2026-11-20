@@ -24,7 +24,7 @@ Leaf: `leaf` consecutive ranks of the suffix array of the mode.
 
     u32 n
     u32 pos[n]    start of the suffix in the text
-    u24 id[n]     file of the suffix
+    u32 id[n]     file of the suffix
     u8  c[n]      values that the key has in common with the key before it (0 for the first key of the leaf)
     u8  len[n]    values stored after them
     u8  dup[n]
@@ -212,27 +212,31 @@ def load_source(src, mode="exact", sa=True):
         return buf, None, doc_starts
     if len(dirs) == 1:
         return buf, np.load(src / f"sa_{mode}.npy"), doc_starts
-    if n >= 2**31 - 1:
-        raise ValueError("more than 2**31 notes: too many for one suffix array of 32-bit integers")
+    if n >= 2**32:
+        raise ValueError("more than 2**32 notes: the leaves store 32-bit positions")
     from pydivsufsort import divsufsort
 
-    return buf, divsufsort(buf[:n]).astype(np.int32, copy=False), doc_starts
+    sa = divsufsort(buf[:n])  # 64-bit integers from 2**31 notes
+    return buf, sa.astype(np.int32, copy=False) if n < 2**31 - 1 else sa, doc_starts
 
 
-def record(name, title, source, copies, versions, ppq, pitches, tick_bytes, tempo_ticks, tempo_mspq) -> bytes:
+def record(name, title, source, copies, versions, ppq, pitches, tick_bytes, tempo_ticks, tempo_mspq,
+           label=None) -> bytes:
     """One file: everything the web app shows. Little-endian:
 
         u32 ppq, u32 copies, u32 versions, u16 source (index in manifest sources, 65535: none)
-        u16 n, name (UTF-8);  u16 n, title (UTF-8; 65535: no title)
+        u16 n, name (UTF-8);  u16 n, title (UTF-8; 65535: no title);  u16 n, label (the same)
         u16 t, u32 tempo_ticks[t], u32 tempo_mspq[t]
         u32 notes, u8 pitches[notes], varint tick differences[notes] (the first from 0)
     """
     name_b = name.encode()[:65535]
     title_b = title.encode()[:65534] if title else None
+    label_b = label.encode()[:65534] if label else None
     return b"".join([
         struct.pack("<IIIH", ppq, copies, versions, source),
         struct.pack("<H", len(name_b)), name_b,
         struct.pack("<H", 65535 if title_b is None else len(title_b)), title_b or b"",
+        struct.pack("<H", 65535 if label_b is None else len(label_b)), label_b or b"",
         struct.pack("<H", len(tempo_ticks)), np.asarray(tempo_ticks, "<u4").tobytes(), np.asarray(tempo_mspq, "<u4").tobytes(),
         struct.pack("<I", len(pitches)), np.asarray(pitches, np.uint8).tobytes(), tick_bytes,
     ])
@@ -294,6 +298,7 @@ def iter_records(src, sources: list, log=print, chunk=1 << 16):
     for d in dirs:
         names = json.loads((d / "names.json").read_text())
         titles = json.loads((d / "titles.json").read_text()) if (d / "titles.json").exists() else [None] * len(names)
+        labels = json.loads((d / "labels.json").read_text()) if (d / "labels.json").exists() else [None] * len(names)
         part_sources = json.loads((d / "sources.json").read_text()) if (d / "sources.json").exists() else []
         doc_sources = np.load(d / "doc_sources.npy") if (d / "doc_sources.npy").exists() else None
         copies = np.load(d / "doc_copies.npy") if (d / "doc_copies.npy").exists() else np.ones(len(names), np.uint32)
@@ -318,7 +323,8 @@ def iter_records(src, sources: list, log=print, chunk=1 << 16):
                 title = titles[i] if titles[i] and is_title(titles[i]) else None
                 data = record(names[i], title, src_id, int(copies[i]), int(versions[i]), int(ppq[i]),
                               text[a:b], raw[ends[i - i0] : ends[i - i0 + 1]],
-                              t_ticks[t_starts[i] : t_starts[i + 1]], t_mspq[t_starts[i] : t_starts[i + 1]])
+                              t_ticks[t_starts[i] : t_starts[i + 1]], t_mspq[t_starts[i] : t_starts[i + 1]],
+                              labels[i])
                 yield first_id + i, text_offset + a, int(family[i]), data
         text_offset += len(text)
         first_id += len(names)
@@ -368,8 +374,6 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
     dup = dup_array(w, n, sa, doc_starts)
     del w
     ids = rank_ids(sa, doc_starts)
-    if len(doc_starts) - 1 >= 1 << 24:
-        raise ValueError("more than 2**24 files: the leaves store 24-bit file ids")
     step(f"{mode}: dup and ids")
 
     # leaves
@@ -388,13 +392,13 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
         idx = np.repeat(sa[g:e].astype(np.int64) + c[g:e] - begin, ln) + np.arange(int(ln.sum()))
         values = text[idx]
         ends = np.r_[begin, ln.sum()]
-        id3 = ids[g:e].astype("<u4").view(np.uint8).reshape(-1, 4)[:, :3]
+        id4 = ids[g:e].astype("<u4")
         for s in range(g, e, leaf):
             t = min(e, s + leaf)
             data = b"".join([
                 np.array([t - s], dtype="<u4").tobytes(),
                 sa[s:t].astype("<u4").tobytes(),
-                id3[s - g : t - g].tobytes(),
+                id4[s - g : t - g].tobytes(),
                 c[s:t].tobytes(), lens[s:t].astype(np.uint8).tobytes(), dup[s:t].tobytes(),
                 values[ends[s - g] : ends[t - g]].tobytes(),
             ])

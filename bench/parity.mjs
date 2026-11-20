@@ -7,14 +7,13 @@
 // --static: a folder or a URL. Queries: --queries (data/bench/all-queries.json:
 // [{notes}]), each in the 4 modes, plus the tunes of collect/evaluate.py.
 
-import { open as openFile, readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { search } from '../web/src/lib/search/core.js';
 import { serverBackend } from '../web/src/lib/search/backends/server.js';
 import { staticBackend } from '../web/src/lib/search/backends/static.js';
 import { parseQuery } from '../web/src/lib/notes.js';
+import { folderStore } from './stores.mjs';
 
 const { values: a } = parseArgs({
   options: {
@@ -24,26 +23,6 @@ const { values: a } = parseArgs({
     verbose: { type: 'boolean', default: false },
   },
 });
-
-export function folderStore(dir) {
-  const missing = (e) => { if (e.code === 'ENOENT') return undefined; throw e; };
-  return {
-    async get(key) {
-      const b = await readFile(join(dir, key)).catch(missing);
-      return b && new Uint8Array(b.buffer, b.byteOffset, b.length);
-    },
-    async getRange(key, off, n) {
-      const f = await openFile(join(dir, key));
-      try {
-        const b = new Uint8Array(n);
-        const { bytesRead } = await f.read(b, 0, n, off);
-        return b.subarray(0, bytesRead);
-      } finally {
-        await f.close();
-      }
-    },
-  };
-}
 
 const backends = [];
 if (a.server) backends.push(serverBackend(a.server));
@@ -79,7 +58,7 @@ try {
 const view = (r) => ({
   files_total: r.files_total, files_exact: r.files_exact, files_approximate: r.files_approximate,
   results: r.results.map((x) => ({
-    doc: x.doc, file: x.file, title: x.title, source: x.source, copies: x.copies, versions: x.versions,
+    doc: x.doc, file: x.file, title: x.title, label: x.label, source: x.source, copies: x.copies, versions: x.versions,
     family: x.family, similar: x.similar, occurrences: x.occurrences, positions: x.positions, match: x.match,
     start: x.start, ppq: x.ppq, notes: x.notes, approximate: x.approximate,
   })),

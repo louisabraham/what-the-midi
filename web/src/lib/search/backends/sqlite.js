@@ -4,7 +4,7 @@
 // package: the page gets it from a sibling checkout (vite.config.js alias
 // "reduck-reader"); Node tests pass it as `reader`.
 
-import { parseRecord } from '../../static-index.js';
+import { parseRecord, rangeSafeFetch } from '../../static-index.js';
 import { FILES_CAP } from '../core.js';
 
 const hex = (v) => Array.from(v, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -35,7 +35,7 @@ function varintIds(b) {
 
 export async function sqliteBackend(base, name, { reader, store, prefix = 'sqlite/v1' } = {}) {
   const mod = reader ?? (await import('reduck-reader'));
-  const st = store ?? mod.httpStore(base);
+  const st = store ?? mod.httpStore(base, { fetch: rangeSafeFetch });
   const opened = [];
   const open = async (id) => {
     const d = await mod.Database.open({ store: st, prefix, databaseId: id, readAhead: 0 });
