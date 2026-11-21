@@ -72,7 +72,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .index import MODES, SEP
+from .index import MODES, SEP, tempo_map
 from .midi import is_title
 from .summary import CAP, K, block_first, block_hist, dup_array, group_first, group_hist, padded_text, rank_ids, words
 from .summary import capped_lcp  # noqa: F401  (tests)
@@ -393,10 +393,10 @@ def iter_records(src, sources: list, log=print, chunk=1 << 16):
                 a, b = int(doc_starts[i]), int(doc_starts[i + 1]) - 1
                 src_id = source_ids[doc_sources[i]] if doc_sources is not None else 65535
                 title = titles[i] if titles[i] and is_title(titles[i]) else None
+                tt, tm = tempo_map(t_ticks[t_starts[i] : t_starts[i + 1]], t_mspq[t_starts[i] : t_starts[i + 1]],
+                                   int(ticks[b - 1]) if b > a else 0)
                 data = record(names[i], title, src_id, int(copies[i]), int(versions[i]), int(ppq[i]),
-                              text[a:b], raw[ends[i - i0] : ends[i - i0 + 1]],
-                              t_ticks[t_starts[i] : t_starts[i + 1]], t_mspq[t_starts[i] : t_starts[i + 1]],
-                              labels[i])
+                              text[a:b], raw[ends[i - i0] : ends[i - i0 + 1]], tt, tm, labels[i])
                 yield first_id + i, text_offset + a, int(family[i]), data
         text_offset += len(text)
         first_id += len(names)

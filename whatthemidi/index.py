@@ -221,6 +221,17 @@ def _check_query(notes, limit):
     return max(1, min(int(limit), MAX_LIMIT))
 
 
+MAX_TEMPOS = 65_535  # a record of the static index stores the number of tempo changes in 16 bits
+
+
+def tempo_map(tempo_ticks, tempo_mspq, last_tick):
+    """The tempo changes that set the time of a note: up to the last note
+    (some files have a tempo change on every tick, also after a melody cut
+    at MAX_NOTES), and at most MAX_TEMPOS of them. The same on every backend."""
+    n = min(MAX_TEMPOS, max(1, int(np.searchsorted(tempo_ticks, last_tick, side="right"))))
+    return tempo_ticks[:n], tempo_mspq[:n]
+
+
 class Database:
     """One index: at most 2**31 notes (32-bit suffix arrays)."""
 
@@ -311,7 +322,8 @@ class Database:
             "ppq": int(self.ppq[doc]),
             "pitches": self.texts["exact"][a:b].tolist(),
             "ticks": self.ticks[a:b].tolist(),
-            "tempo": {"ticks": self.tempo_ticks[c:d].tolist(), "mspq": self.tempo_mspq[c:d].tolist()},
+            "tempo": dict(zip(("ticks", "mspq"), (t.tolist() for t in tempo_map(
+                self.tempo_ticks[c:d], self.tempo_mspq[c:d], int(self.ticks[b - 1]) if b > a else 0)))),
         }
 
     def records(self, ids):
