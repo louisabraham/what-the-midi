@@ -5,7 +5,9 @@ of the static index (exact mode only) and the FTS5 database of the old
 `demo/sqlite-s3/build_db.py`. Both are in the git history (commit
 `6ab2388`). The web app now uses version 2 of the static index and the
 databases of `whatthemidi/sqlite_export.py` (see the main README), and
-`bench/parity.mjs` checks that its backends give the same results.
+`bench/parity.mjs` checks that its backends give the same results. The
+section "Version 2 on S3" (21 November) measures the search of the page
+on the 3 backends.
 
 `fts5.py` indexes the same melodies with SQLite FTS5 and compares the
 search time with the suffix array, locally and on
@@ -24,6 +26,11 @@ search in 177 ms, against 486 ms for FTS5 with the reduck-sqlite reader
 
 **With a server on Cloudflare** (D1 and a Worker): 43 ms for a search once
 warm, 117 to 145 ms for a new visitor, $5.80 per month up to 8.4 M searches.
+
+**Version 2, the search of the page on S3** (9.2 M voices, 2.17 G notes, 4
+modes, with the records of the results): open and first search of a new
+visitor in 684 ms on the static index (167 GB) and 2.4 s on SQLite in
+the browser (21 GB). The 3 backends give the same results.
 
 ## Method
 
@@ -452,6 +459,51 @@ p90 224 ms, max 383 ms on S3; 27 ms, 38 ms and 113 ms in the model of
 - The upload is about 15.5 GB of requests and 50 min of SQLite time,
   with pauses for `LOCAL_STORAGE_LIMIT`: about 1.5 to 2 hours.
 
+## Version 2 on S3: the search of the page, 3 backends
+
+21 November 2026. The full collection with one melody per voice: 9.2 M
+voices, 2.17 G notes, 4 modes. The data is on S3 (eu-west-3); the
+measurements run from Paris. The times are for the whole search of the
+page (`web/src/lib/search/core.js`): the count, the first files, their
+families, and the records of the 10 results. The tables above measure
+only the count.
+
+| | Static index | SQLite in browser |
+| --- | --- | --- |
+| On S3 | 166.7 GB, 634 objects: about 39.5 GB per mode, 9.0 GB shared (text, docs, records) | 21.3 GB: 3.5 to 5.4 GB per mode, 2.0 GB of records |
+| Build | 3.9 h for the 4 modes with the upload (`--upload`), 44 GB of RAM | 18 to 40 min per mode, 3 min for the records |
+| Upload | during the build (14 MB/s) | 5 to 11 min per database |
+
+The storage costs about $4.00 per month for the static index and $0.51
+for SQLite (S3 Standard, $0.024 per GB per month).
+
+**Same results:** `bench/parity.mjs` on the server (`data/db-all`), the
+static index and SQLite on S3: 286 searches (13 tunes and 60 queries of
+`all-queries.json`, in the 4 modes), 0 different.
+
+**New visitors** (`bench/visitor.mjs`): 20 visitors per backend, each a
+new Node process (empty caches, new connections), open, then 2 searches
+of `all-queries.json` (exact, then ignore octave):
+
+| Backend | Open | Open + 1st search (p90) | 2nd search (p90) | GETs, bytes per visitor |
+| --- | --- | --- | --- | --- |
+| Server (on this computer) | 13 ms | 18 ms (27 ms) | 4 ms (100 ms) | 5 requests, 0.13 MB |
+| Static index | 183 ms | **684 ms** (822 ms) | **405 ms** (678 ms) | 52, 0.75 MB |
+| SQLite in browser | 545 ms | 2,365 ms (6,308 ms) | 1,156 ms (5,785 ms) | 60, 2.2 MB |
+
+- **The static index is 3.5 times faster than SQLite for a new visitor**,
+  with 3 times fewer bytes. Its open reads the manifest and the root of
+  each tree; a search reads 2 rounds of nodes, then the docs and the
+  records of the results.
+- **SQLite has a long tail:** a query with many files reads many pages of
+  the FTS5 index to count them (p90 6.3 s).
+- **In a browser,** S3 gives at most 6 connections (HTTP/1.1), so the
+  searches with many GETs are slower than in Node. The approximate search
+  of "F5 A4 A#4 C5 D5 C5 F5 A#4" (Chromium, 3 approximate results on every
+  backend): static 5.7 s (129 GETs, 1.8 MB), SQLite 3.9 s (145 GETs, 4.4
+  MB), server 64 ms. In Node, static takes 1.1 s for the same search. A
+  CDN with HTTP/2 (CloudFront, R2) removes the limit of 6 connections.
+
 ## Cloudflare D1: the FTS5 database behind a Worker
 
 The FTS5 database of the old page (`data/demo-all.sqlite`: exact mode,
@@ -564,6 +616,17 @@ node bench/cold.mjs --s3 <bucket> --region eu-west-3 --db all-f16 --range-gets -
 uv run demo/sqlite-s3/build_db.py data/db-all data/demo-all.sqlite   # 35 min
 sqlite-convert -db data/demo-all.sqlite -to s3://<bucket> -region eu-west-3 -id what-the-midi-all -preset reader -optimize=false
 node bench/cold.mjs --base https://<bucket>.s3.eu-west-3.amazonaws.com --db what-the-midi-all --range-gets --warm-tokens [--zstd native] --queries data/bench/all-queries.json
+```
+
+Version 2 on S3, the search of the page (`<host>`: the host of the bucket):
+
+```sh
+uv run what-the-midi static data/db-all data/static/all --upload s3://<bucket>/static/v2/all   # 3.9 h
+uv run what-the-midi sqlite data/db-all data/sqlite-all --name what-the-midi-all
+sqlite-convert -db data/sqlite-all/what-the-midi-all-exact.sqlite -to s3://<bucket> -region eu-west-3 -id what-the-midi-all-exact -preset reader -optimize=false   # each database
+uv run what-the-midi serve data/db-all
+node bench/parity.mjs --server http://127.0.0.1:8765 --static https://<host>/static/v2/all --sqlite https://<host> --db what-the-midi-all
+node bench/visitor.mjs --server http://127.0.0.1:8765 --static https://<host>/static/v2/all --sqlite https://<host> --db what-the-midi-all --out bench/results/visitor-s3-all.json
 ```
 
 Cloudflare D1 (`d1/`; the Worker is deployed with `WRITES = true` and the

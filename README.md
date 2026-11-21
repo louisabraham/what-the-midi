@@ -49,7 +49,7 @@ file, and the record of a file (name, metadata, notes, ticks, tempo).
 | --- | --- | --- |
 | Server | `what-the-midi serve`: suffix arrays in memory | `index` or `collect/run.py build`, then `summarize` |
 | Static index | a bucket or a CDN, read with range GETs, no server | `what-the-midi static data/db data/static` |
-| SQLite | a bucket, read by the reduck-sqlite reader (SQLite in WebAssembly), no server | `what-the-midi sqlite data/db data/sqlite --name <name>`, then `sqlite-convert` |
+| SQLite in browser | a bucket, read by the reduck-sqlite reader (SQLite in WebAssembly), no server | `what-the-midi sqlite data/db data/sqlite --name <name>`, then `sqlite-convert` |
 
 ```sh
 uv run what-the-midi static data/db data/static       # 4 modes; --modes exact to build one at a time
@@ -62,6 +62,9 @@ uv run what-the-midi serve-static data/sqlite-store --port 8768
 node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static --sqlite data/sqlite-store --db what-the-midi-dev
 ```
 
+The page takes its default URLs from `web/.env.local` (not in git):
+`VITE_STATIC_URL`, `VITE_SQLITE_BASE` and `VITE_SQLITE_DB`.
+
 - **Same results:** the files are numbered in rank order (most copies
   first), so the results of a search are the first files that contain
   it, on every backend. The files of one family (near copies, excerpts,
@@ -71,11 +74,15 @@ node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static --sqli
   suffix array, a shared text, and a record per file. The nodes on the
   way down hold the number of files and the 50 first files of each
   child, so a search reads 2 rounds of GETs, then the records of the
-  results. 17.7 bytes per note and mode, about 130 GB for 4 modes of the
-  full collection, in files of 256 MiB (a CDN caches them).
-- **SQLite (`whatthemidi/sqlite_export.py`):** one FTS5 database per mode
-  (tokens of 4 values, 6 in the modes with 12 values), with a table of
-  the patterns shorter than a token, and a database of the records. The
+  results. About 18 bytes per note and mode: 167 GB for the 4 modes of
+  the full collection, 9 GB of it shared by the modes (text, docs,
+  records), in files of 256 MiB (a CDN caches them). Build: 3.9 h for
+  the 4 modes, 44 GB of RAM; `--upload` sends each part during the build.
+- **SQLite in browser (`whatthemidi/sqlite_export.py`):** one FTS5
+  database per mode (tokens of 4 values, 6 in the modes with 12 values),
+  with a table of the patterns shorter than a token, and a database of
+  the records. 21 GB on S3 for the full collection (19.3 GB for the 4
+  modes, 2.0 GB of records); 18 to 40 min to build each mode. The
   reader is a private package of reduck-sqlite: Vite takes it from
   `../reduck-sqlite/reader` (`READER=`), and without it the page has no
   SQLite backend.
@@ -204,17 +211,19 @@ On an Apple M4 Max (16 cores, 128 GB RAM):
 | Index                              | Files  | Unique melodies        | Notes | Index on disk  | Build  |
 | ---------------------------------- | ------ | ---------------------- | ----- | -------------- | ------ |
 | Lakh `clean_midi`                  | 17k    | 14k                    | 24 M  | 0.6 GB         | 4 s    |
-| 10 public collections (`collect/`) | 11.4 M | 4.6 M, in 4.2 M groups | 1.7 G | 39 GB, 2 parts | 10 min |
+| 9 public collections (`collect/`)  | 9.2 M  | 9.2 M voices, 7.2 M families | 2.17 G | 59 GB, 2 parts | 12 min |
 
-- Reading and deduplicating the first 9.3 M files: 52 min, most of it
-  for the 5 M files of Sourdough.
+- Summaries (`summarize`): 21 min, 19 GB of RAM. Families: 6 min, 11 GB.
 - Search in the full index: 1 to 2 ms, about 30 ms when the disk cache
   is cold.
 - The server keeps the file names and titles in RAM (1.7 GB for the full
   index) and memory-maps the rest.
-- The build needs about 45 GB of RAM for the full index.
+- The build needs about 52 GB of RAM for the full index.
 - SQLite FTS5 with 4-note tokens, on the same notes: 13 times slower for
   the median query, 937 ms for the worst one (`bench/README.md`).
+- With no server, from S3, the open and the first search of a new
+  visitor: 684 ms on the static index, 2.4 s on SQLite in the browser
+  (`bench/visitor.mjs`; "Version 2 on S3" in `bench/README.md`).
 
 ## API
 
