@@ -61,6 +61,7 @@ The summaries are the ones of whatthemidi/summary.py, which the server uses.
 """
 
 import json
+import re
 import resource
 import struct
 import subprocess
@@ -561,7 +562,8 @@ def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0
         "notes": manifest["notes"],
         "files": manifest["files"],
         "total_bytes": sum(sizes.values()),
-        "bytes": {key: sum(v for name, v in sizes.items() if name.startswith(key))
+        # text-00000.bin, docs-…, records-…, then <mode>/…
+        "bytes": {key: sum(v for name, v in sizes.items() if re.match(rf"{key}[-/]", name))
                   for key in ["text", "docs", "records", *manifest["modes"]]},
         "seconds": round(time.time() - started, 1),
         "peak_ram_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024),

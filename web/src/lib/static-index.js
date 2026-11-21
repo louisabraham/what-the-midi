@@ -23,35 +23,50 @@ const SEP = 255;
 const FORMAT = 'what-the-midi-static';
 const VERSION = 2;
 
+/** Runs fn again after a network error (for example a connection reset): 3 tries at most. */
+export async function retryNetwork(fn) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!(e instanceof TypeError) || i >= 2) throw e;
+      await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+    }
+  }
+}
+
 /**
  * fetch for range GETs: a response shorter than its Range is fetched again
  * with no cache (a browser cache can join cached and new pieces of an
  * object wrongly). For stores that take a fetch, as the reduck-sqlite reader.
  */
-export async function rangeSafeFetch(url, init = {}) {
-  const res = await fetch(url, init);
-  const range = /bytes=(\d+)-(\d+)/.exec(new Headers(init.headers).get('Range') ?? '');
-  if (!range || res.status !== 206) return res;
-  const b = new Uint8Array(await res.arrayBuffer());
-  if (b.length >= Number(range[2]) - Number(range[1]) + 1) return new Response(b, { status: 206, headers: res.headers });
-  return fetch(url, { ...init, cache: 'no-store' });
+export function rangeSafeFetch(url, init = {}) {
+  return retryNetwork(async () => {
+    const res = await fetch(url, init);
+    const range = /bytes=(\d+)-(\d+)/.exec(new Headers(init.headers).get('Range') ?? '');
+    if (!range || res.status !== 206) return res;
+    const b = new Uint8Array(await res.arrayBuffer());
+    if (b.length >= Number(range[2]) - Number(range[1]) + 1) return new Response(b, { status: 206, headers: res.headers });
+    return fetch(url, { ...init, cache: 'no-store' });
+  });
 }
 
 /** GETs <base>/<key>: a public bucket, a CDN, a static server. */
 export function httpStore(base, { headers = {}, fetch: f = (...a) => globalThis.fetch(...a) } = {}) {
   base = base.replace(/\/+$/, '');
-  const body = async (res, key) => {
-    if (!res.ok) throw new Error(`GET ${key}: ${res.status} ${res.statusText}`);
-    return new Uint8Array(await res.arrayBuffer());
-  };
+  const load = (key, init) =>
+    retryNetwork(async () => {
+      const res = await f(`${base}/${key}`, init);
+      if (!res.ok) throw new Error(`GET ${key}: ${res.status} ${res.statusText}`);
+      return { res, b: new Uint8Array(await res.arrayBuffer()) };
+    });
   return {
     async get(key) {
-      return body(await f(`${base}/${key}`, { headers }), key);
+      return (await load(key, { headers })).b;
     },
     async getRange(key, off, n) {
       const get = async (init) => {
-        const res = await f(`${base}/${key}`, { ...init, headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } });
-        const b = await body(res, key);
+        const { res, b } = await load(key, { ...init, headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } });
         return res.status === 206 ? b : b.subarray(off, off + n); // a server that ignores Range
       };
       const b = await get({});

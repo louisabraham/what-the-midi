@@ -128,6 +128,8 @@ def test_two_parts_and_groups(tmp_path, two_parts, melodies, monkeypatch):
     out = tmp_path / "static"
     stats = build(two_parts, out, leaf=16, fanout=4, part_bytes=256, k=4, progress=False)
     assert stats["notes"] == sum(len(p) + 1 for p in melodies.values() if p)
+    # each file in one group: "transpose" does not count the files of "transpose_octave"
+    assert sum(stats["bytes"].values()) == stats["total_bytes"] - (out / "manifest.json").stat().st_size
     check(two_parts, out, melodies, tmp_path, 4)
 
 
