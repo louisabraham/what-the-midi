@@ -92,12 +92,43 @@ interval sequence, or when one is an excerpt of the other: 80 % of its
 8-note windows (any key) are in a file at most 8 times longer. The
 excerpts are found with the suffix array of the "transpose" mode.
 Families form around leaders, without chains, and an excerpt joins its
-container but a container never joins its excerpt. On the full index
-(4.19 M files): about 5 min with 16 processes, 30 GB of RAM, 15 % of
-the files grouped. In the top 50 rows, the copies of the same melody go
-from 334 to 59.
+container but a container never joins its excerpt. Containment makes no
+chains either: an excerpt family joins only a container family that joins
+nothing, with at least as many files, and that at most 5 excerpt families
+join. Without these limits, one family of the full index had 10,165
+files of about 1,000 songs: a riff joined a remix that quotes it, and the
+other songs of that remix then joined too.
+
+On the full index (9.2 M voices, November 2026): 6 min with 16
+processes, 11 GB of RAM; 2.03 M files (22 %) are grouped, 1.51 M of
+them as near copies. The largest family is 2,354 copies of the
+Megalovania riff, most of them named "Untitled". On the old index (4.19
+M melodies), in the top 50 rows, the copies of the same melody went from
+334 to 59.
 
 ## Results (November 2026)
+
+One melody per voice (`whatthemidi/midi.py`), 21 November 2026. GigaMIDI
+is not in this ingest: its download needs an account.
+
+| Source        | Files          | Same bytes | Same voice  | No voice  | Errors | New voices    | Notes      |
+| ------------- | -------------- | ---------- | ----------- | --------- | ------ | ------------- | ---------- |
+| lakh_clean    | 17,243         | 0          | 27,373      | 6         | 77     | 86,750        | 26 M       |
+| midiman       | 127,693        | 27,181     | 123,956     | 685       | 405    | 388,137       | 113 M      |
+| magic_of_midi | 168,561        | 114,643    | 86,950      | 656       | 234    | 212,452       | 51 M       |
+| geocities     | 48,265         | 46,373     | 6,061       | 1         | 28     | 4,270         | 1 M        |
+| lakh_full     | 177,640        | 143,190    | 111,364     | 28        | 177    | 124,910       | 40 M       |
+| los_angeles   | 404,715        | 149,030    | 229,124     | 769       | 336    | 1,054,750     | 380 M      |
+| bread         | 943,109        | 695,909    | 382,350     | 6,282     | 288    | 268,785       | 116 M      |
+| monster       | 2,335,783      | 90,444     | 3,516,225   | 366,063   | 61     | 2,241,211     | 525 M      |
+| sourdough     | 4,979,331      | 598,662    | 2,718,537   | 723,490   | 1,899  | 4,837,160     | 975 M      |
+| **total**     | **9,202,340**  |            |             |           |        | **9,218,425** | **2.23 G** |
+
+"Same voice" counts the voices found before (in a file of a row above, or
+twice in one file). "No voice": no voice of at least 8 notes. The index
+cuts a voice at 65,536 notes: 2.17 G notes indexed.
+
+The old ingest, one melody per file (the highest note at each time):
 
 | Source        | Files          | Same bytes | Same melody | < 8 notes | Errors | New melodies  | Notes      |
 | ------------- | -------------- | ---------- | ----------- | --------- | ------ | ------------- | ---------- |

@@ -45,9 +45,16 @@ Families form in 2 steps:
    by id; a file that no family has yet starts a family and takes the
    files directly related to it. No chains.
 2. Containment works one way: the family of an excerpt joins the family
-   of its container (the container family with the smallest id). A
-   container never joins its excerpt, so 2 pieces that contain the same
-   short pattern stay apart.
+   of its container. A container never joins its excerpt, so 2 pieces
+   that contain the same short pattern stay apart. With no chains: an
+   excerpt family joins the container family with the smallest id that
+   joins no other family, and only when it has at most as many files
+   (a riff in 2,000 files does not join the one remix that quotes it).
+   A container family that more than MAX_EXCERPTS families would join
+   gets none: it is a medley, a long improvisation or a scale, and the
+   excerpts of different songs would join through it. On the full
+   collection, with chains and no limit, one family had 10,165 files of
+   about 1,000 songs.
 """
 
 import json
@@ -60,8 +67,6 @@ from pathlib import Path
 
 import numpy as np
 from pydivsufsort import sa_search
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
 
 SEP = 255  # whatthemidi.index.SEP: the separator, and no interval
 BINS = 64  # MinHash bins (neardup.py)
@@ -78,6 +83,7 @@ ANCHOR = 12  # intervals per anchor
 ANCHOR_CAP = 5000  # an anchor found in more places is not used
 MAX_CANDIDATES = 300  # containers checked per file
 MAX_CONTAINERS = 50  # an excerpt in more files is a common pattern (a scale, an arpeggio, a loop): no family
+MAX_EXCERPTS = 5  # excerpt families that join one container family, at most
 TASK_FILES = 5000  # files per task: larger tasks need much more memory
 EMPTY = np.uint32(0xFFFFFFFF)
 FORMS = ("pitches", "intervals", "no_repeats")
@@ -349,22 +355,27 @@ def leaders(n, pairs):
     return leader
 
 
-def attach(family, pairs):
-    """The family of each excerpt (pairs[:, 0]) joins the family of its
-    container (pairs[:, 1]) with the smallest id. Returns the families,
-    each named by its smallest file id."""
+def attach(family, pairs, max_excerpts=MAX_EXCERPTS):
+    """The family of each excerpt (pairs[:, 0]) joins the family of a
+    container (pairs[:, 1]), with no chains (see the module docstring).
+    Returns the families, each named by its smallest file id."""
     n = len(family)
+    size = np.bincount(family, minlength=n)
     fe, fc = family[pairs[:, 0]], family[pairs[:, 1]]
-    keep = fe != fc
+    keep = (fe != fc) & (size[fe] <= size[fc])
     fe, fc = fe[keep], fc[keep]
+    joins = np.zeros(n, dtype=bool)
+    joins[fe] = True
+    fe, fc = fe[~joins[fc]], fc[~joins[fc]]  # only containers that join nothing
     order = np.lexsort((fc, fe))
     fe, fc = fe[order], fc[order]
-    first = np.r_[True, fe[1:] != fe[:-1]]
-    links = np.stack([fe[first], fc[first]], axis=1)
-    graph = coo_matrix((np.ones(len(links), np.int8), (links[:, 0], links[:, 1])), shape=(n, n))
-    _, component = connected_components(graph, directed=False)
-    group = component[family]
-    first_id = np.full(group.max() + 1, n, dtype=np.int64)
+    first = np.r_[True, fe[1:] != fe[:-1]][: len(fe)]  # the container family with the smallest id
+    fe, fc = fe[first], fc[first]
+    ok = np.bincount(fc, minlength=n)[fc] <= max_excerpts
+    target = np.arange(n)
+    target[fe[ok]] = fc[ok]
+    group = target[family]
+    first_id = np.full(n, n, dtype=np.int64)
     np.minimum.at(first_id, group, np.arange(n))
     return first_id[group]
 

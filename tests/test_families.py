@@ -73,3 +73,16 @@ def test_families_of_an_index_in_parts(tmp_path):
     assert np.load(tmp_path / "part-001" / "doc_family.npy").tolist() == [1, 0]
     assert stats["families"] == 2
     assert open_database(tmp_path).families_of([0, 1, 2, 3]) == [0, 1, 1, 0]
+
+
+def test_attach_has_no_chains_and_no_hubs():
+    from families import attach
+
+    # 2 is an excerpt of 1, 1 of 0: 1 joins 0, and 2 stays apart (no chain)
+    assert attach(np.arange(3), np.array([[1, 0], [2, 1]])).tolist() == [0, 0, 2]
+    # 6 excerpt families of one container (a medley): none joins it
+    hub = np.array([[i, 0] for i in range(1, 7)])
+    assert attach(np.arange(7), hub, max_excerpts=5).tolist() == list(range(7))
+    assert attach(np.arange(7), hub, max_excerpts=6).tolist() == [0] * 7
+    # a family of 3 files (1, 2, 3) does not join a container family of 1 file
+    assert attach(np.array([0, 1, 1, 1]), np.array([[1, 0]])).tolist() == [0, 1, 1, 1]
