@@ -82,7 +82,9 @@ The page takes its default URLs from `web/.env.local` (not in git):
   database per mode (tokens of 4 values, 6 in the modes with 12 values),
   with a table of the patterns shorter than a token, and a database of
   the records. 21 GB on S3 for the full collection (19.3 GB for the 4
-  modes, 2.0 GB of records); 18 to 40 min to build each mode. The
+  modes, 2.0 GB of records); 18 to 40 min to build each mode. The page
+  reads a phrase in 8 ranges of file ids at the same time, so that the
+  GETs of a long doclist run in parallel. The
   reader is a private package of reduck-sqlite: Vite takes it from
   `../reduck-sqlite/reader` (`READER=`), and without it the page has no
   SQLite backend.
@@ -222,7 +224,7 @@ On an Apple M4 Max (16 cores, 128 GB RAM):
 - SQLite FTS5 with 4-note tokens, on the same notes: 13 times slower for
   the median query, 937 ms for the worst one (`bench/README.md`).
 - With no server, from S3, the open and the first search of a new
-  visitor: 684 ms on the static index, 2.4 s on SQLite in the browser
+  visitor: 684 ms on the static index, 1.2 s on SQLite in the browser
   (`bench/visitor.mjs`; "Version 2 on S3" in `bench/README.md`).
 
 ## API

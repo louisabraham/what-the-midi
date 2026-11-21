@@ -29,7 +29,7 @@ warm, 117 to 145 ms for a new visitor, $5.80 per month up to 8.4 M searches.
 
 **Version 2, the search of the page on S3** (9.2 M voices, 2.17 G notes, 4
 modes, with the records of the results): open and first search of a new
-visitor in 684 ms on the static index (167 GB) and 2.4 s on SQLite in
+visitor in 684 ms on the static index (167 GB) and 1.2 s on SQLite in
 the browser (21 GB). The 3 backends give the same results.
 
 ## Method
@@ -489,19 +489,28 @@ of `all-queries.json` (exact, then ignore octave):
 | --- | --- | --- | --- | --- |
 | Server (on this computer) | 13 ms | 18 ms (27 ms) | 4 ms (100 ms) | 5 requests, 0.13 MB |
 | Static index | 183 ms | **684 ms** (822 ms) | **405 ms** (678 ms) | 52, 0.75 MB |
-| SQLite in browser | 545 ms | 2,365 ms (6,308 ms) | 1,156 ms (5,785 ms) | 60, 2.2 MB |
+| SQLite in browser | 460 ms | 1,232 ms (2,695 ms) | 655 ms (3,462 ms) | 60, 2.2 MB |
 
-- **The static index is 3.5 times faster than SQLite for a new visitor**,
+- **The static index is 1.8 times faster than SQLite for a new visitor**,
   with 3 times fewer bytes. Its open reads the manifest and the root of
   each tree; a search reads 2 rounds of nodes, then the docs and the
   records of the results.
-- **SQLite has a long tail:** a query with many files reads many pages of
-  the FTS5 index to count them (p90 6.3 s).
+- **SQLite reads a phrase in 8 ranges of file ids at the same time**
+  (`SLICES` in `backends/sqlite.js`). A phrase of common tokens reads
+  long doclists: the 9 tokens of Happy Birthday (any key) are each in
+  197,000 to 1.2 M files, the phrase in 1,228, and FTS5 reads 13.5 MB to
+  count them. SQLite learns the next page only after it reads the one
+  before, so one statement makes one GET at a time (288 GETs, 15.2 s).
+  With 8 ranges, the GETs run 8 at a time, for the same bytes: the search
+  went from 17.3 s to 3.7 s in Node, and from about 20 s to 4.1 s in
+  Chromium (static index: 1.6 s). The new visitors above went from 2,365
+  ms (p90 6,308 ms) to 1,232 ms (p90 2,695 ms). Read-ahead 16 of the
+  reader instead: 9.1 s and 124 MB, because it GETs whole chunks.
 - **In a browser,** S3 gives at most 6 connections (HTTP/1.1), so the
   searches with many GETs are slower than in Node. The approximate search
   of "F5 A4 A#4 C5 D5 C5 F5 A#4" (Chromium, 3 approximate results on every
-  backend): static 5.7 s (129 GETs, 1.8 MB), SQLite 3.9 s (145 GETs, 4.4
-  MB), server 64 ms. In Node, static takes 1.1 s for the same search. A
+  backend): static 5.7 s (129 GETs, 1.8 MB), SQLite 2.0 s (145 GETs, 4.4
+  MB; 3.9 s before the 8 ranges), server 64 ms. In Node, static takes 1.1 s for the same search. A
   CDN with HTTP/2 (CloudFront, R2) removes the limit of 6 connections.
 
 ## Cloudflare D1: the FTS5 database behind a Worker

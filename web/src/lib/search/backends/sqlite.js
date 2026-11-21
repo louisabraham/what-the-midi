@@ -33,6 +33,39 @@ function varintIds(b) {
   return out;
 }
 
+/**
+ * Statements at a time for a phrase: each reads the rows of one range of
+ * file ids. SQLite learns the next page of a doclist only after it reads
+ * the one before, so one statement makes one GET at a time; 8 ranges make
+ * 8 GETs at a time, for about the same pages.
+ */
+export const SLICES = 8;
+
+/**
+ * The smallest file ids of the phrase q, at most cap + 1 of them, read in
+ * SLICES ranges of ids at the same time. A range stops at its share of
+ * cap + 1; the ranges that reach it continue only while the total is at
+ * most cap. Returns {files: min(files, cap + 1), ids}: with files <= cap,
+ * all the ids; else at least the first ceil((cap + 1) / SLICES) ids.
+ */
+export async function phraseIds(d, q, cap, n) {
+  const share = Math.ceil((cap + 1) / SLICES);
+  const bounds = Array.from({ length: SLICES + 1 }, (_, i) => (i === SLICES ? Number.MAX_SAFE_INTEGER : Math.floor((i * n) / SLICES)));
+  const sql = 'SELECT rowid AS id FROM m WHERE m MATCH ? AND rowid >= ? AND rowid < ? LIMIT ?';
+  const read = (from, i, limit) => d.all(sql, [q, from, bounds[i + 1], limit]).then((rows) => rows.map((r) => r.id));
+  const parts = await Promise.all(bounds.slice(0, -1).map((a, i) => read(a, i, share)));
+  let total = parts.reduce((t, p) => t + p.length, 0);
+  // the ranges that stopped at their share, while the total leaves room
+  const open = parts.map((p, i) => (p.length === share ? i : -1)).filter((i) => i >= 0);
+  if (open.length && total <= cap) {
+    const more = await Promise.all(open.map((i) => read(parts[i].at(-1) + 1, i, cap + 1 - total)));
+    open.forEach((i, j) => parts[i].push(...more[j]));
+    total = parts.reduce((t, p) => t + p.length, 0);
+  }
+  // the ranges before the first one that stopped are complete: their ids come first
+  return { files: Math.min(total, cap + 1), ids: parts.flat() };
+}
+
 export async function sqliteBackend(base, name, { reader, store, prefix = 'sqlite/v1' } = {}) {
   const mod = reader ?? (await import('reduck-reader'));
   const st = store ?? mod.httpStore(base, { fetch: rangeSafeFetch });
@@ -74,14 +107,11 @@ export async function sqliteBackend(base, name, { reader, store, prefix = 'sqlit
     }
     const q = phrase(values, w);
     if (allCap) {
-      const rows = await d.all(`SELECT rowid AS id FROM m WHERE m MATCH ? LIMIT ${allCap + 1}`, [q]);
-      return { files: rows.length, ids: rows.length > allCap ? null : rows.map((r) => r.id) };
+      const r = await phraseIds(d, q, allCap, Number(meta.files));
+      return { files: r.files, ids: r.files > allCap ? null : r.ids };
     }
-    const [count, first] = await Promise.all([
-      d.all(`SELECT count(*) AS n FROM (SELECT rowid FROM m WHERE m MATCH ? LIMIT ${FILES_CAP + 1})`, [q]),
-      d.all(`SELECT rowid AS id FROM m WHERE m MATCH ? ORDER BY rowid LIMIT ${k}`, [q]),
-    ]);
-    return { files: count[0].n, ids: first.map((r) => r.id) };
+    const r = await phraseIds(d, q, FILES_CAP, Number(meta.files));
+    return { files: r.files, ids: r.ids.slice(0, k) };
   }
 
   return {
@@ -95,8 +125,9 @@ export async function sqliteBackend(base, name, { reader, store, prefix = 'sqlit
     async families(ids) {
       const missing = [...new Set(ids.filter((id) => !families.has(id)))];
       if (missing.length) {
-        const rows = await files.all(`SELECT id, family FROM files WHERE id IN (${missing.map(() => '?').join(',')})`, missing);
-        for (const r of rows) families.set(r.id, r.family);
+        // one statement per file: the reader GETs their pages in parallel
+        const rows = await Promise.all(missing.map((id) => files.all('SELECT id, family FROM files WHERE id = ?', [id])));
+        for (const [r] of rows) if (r) families.set(r.id, r.family);
       }
       return ids.map((id) => families.get(id));
     },
