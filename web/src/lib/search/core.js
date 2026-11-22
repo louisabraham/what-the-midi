@@ -19,6 +19,7 @@ import { encode, isTranspose, modeName, occurrences } from './modes.js';
 import { secondsOf } from './tempo.js';
 
 export const MAX_NOTES = 64;
+export const MIN_QUERY = 6; // shorter queries: the SQLite tokens are 6 notes long (whatthemidi/sqlite_export.py)
 export const LIMIT = 10;
 export const K = 50; // files asked to find(): enough for LIMIT families
 export const FILES_CAP = 10_000; // files counted, at most (SQLite cannot count more fast)
@@ -74,10 +75,9 @@ export function collapse(ids, families, limit) {
   return [...kept.values()].slice(0, limit);
 }
 
-function check(notes, transpose) {
-  if (!notes.length) throw new Error('enter some notes');
+function check(notes) {
+  if (notes.length < MIN_QUERY) throw new Error(`enter at least ${MIN_QUERY} notes`);
   if (notes.length > MAX_NOTES) throw new Error(`at most ${MAX_NOTES} notes`);
-  if (transpose && notes.length < 2) throw new Error('a search with transposition needs at least 2 notes');
 }
 
 /**
@@ -85,7 +85,7 @@ function check(notes, transpose) {
  * server: {query, files_total, files_exact, files_approximate, results}.
  */
 export async function search(backend, { notes, octave = false, transpose = false, limit = LIMIT, context = CONTEXT, approximate = true, candidates = CANDIDATES }) {
-  check(notes, transpose);
+  check(notes);
   const started = performance.now();
   const mode = modeName(octave, transpose);
   const values = encode(notes, mode);

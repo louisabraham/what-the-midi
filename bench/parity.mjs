@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { search } from '../web/src/lib/search/core.js';
+import { MIN_QUERY, search } from '../web/src/lib/search/core.js';
 import { serverBackend } from '../web/src/lib/search/backends/server.js';
 import { staticBackend } from '../web/src/lib/search/backends/static.js';
 import { parseQuery } from '../web/src/lib/notes.js';
@@ -39,7 +39,7 @@ const TUNES = [
   'E5 D#5 E5 D#5 E5 B4 D5 C5 A4', 'A#5 F5 E5 F5 A#5 F5 A5 F5 G5 F5 E5 F5 G5 F5 A5 F5 A#5 F5 E5 F5 A#5',
   'F5 A4 A#4 C5 D5 C5 F5 A#4', '79,74,71,67,71,67,72,67,74,67,76,67', 'E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 E4 D4 D4',
   'C4 C4 G4 G4 A4 A4 G4 F4 F4 E4 E4 D4 D4 C4', 'G4 G4 G4 D#4 F4 F4 F4 D4', 'E4 E4 E4 E4 E4 E4 E4 G4 C4 D4 E4',
-  'G4 G4 A4 G4 C5 B4 G4 G4 A4 G4 D5 C5', 'E4', 'C4 D4', 'C4 C4 C4',
+  'G4 G4 A4 G4 C5 B4 G4 G4 A4 G4 D5 C5',
 ];
 const queries = TUNES.map(parseQuery);
 try {
@@ -67,9 +67,9 @@ const view = (r) => ({
 let checked = 0;
 let failed = 0;
 const times = backends.map(() => []);
-for (const notes of queries) {
+// the page searches only queries of MIN_QUERY notes or more
+for (const notes of queries.filter((q) => q.length >= MIN_QUERY)) {
   for (const [octave, transpose] of [[false, false], [true, false], [false, true], [true, true]]) {
-    if (transpose && notes.length < 2) continue;
     const out = [];
     for (const [i, b] of backends.entries()) {
       const t = performance.now();

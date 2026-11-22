@@ -79,12 +79,15 @@ The page takes its default URLs from `web/.env.local` (not in git):
   records), in files of 256 MiB (a CDN caches them). Build: 3.9 h for
   the 4 modes, 44 GB of RAM; `--upload` sends each part during the build.
 - **SQLite in browser (`whatthemidi/sqlite_export.py`):** one FTS5
-  database per mode (tokens of 4 values, 6 in the modes with 12 values),
-  with a table of the patterns shorter than a token, and a database of
-  the records. 21 GB on S3 for the full collection (19.3 GB for the 4
-  modes, 2.0 GB of records); 18 to 40 min to build each mode. The page
-  reads a phrase in 8 ranges of file ids at the same time, so that the
-  GETs of a long doclist run in parallel. The
+  database per mode, with tokens of 6 notes (5 intervals in "any key"),
+  a table of the 4-note patterns for the approximate search, and a
+  database of the records. 27.4 GB on S3 for the full collection (25.4 GB
+  for the 4 modes, 2.0 GB of records); 33 to 43 min to build each mode.
+  FTS5 reads the list of files of each token of a phrase, and a 4-note
+  token is in up to 1.2 M files: with 6-note tokens, Happy Birthday (any
+  key) reads 3.0 MB instead of 14.9 MB. So a query needs at least 6
+  notes. The page reads a phrase in 8 ranges of file ids at the same
+  time, so that the GETs of a long doclist run in parallel. The
   reader is a private package of reduck-sqlite: Vite takes it from
   `../reduck-sqlite/reader` (`READER=`), and without it the page has no
   SQLite backend.
@@ -165,7 +168,8 @@ repeat a file. On the 10 tunes of `collect/evaluate.py`, this order puts
 the right piece first for 8 tunes, against 7 for the score of the
 server before (`log2(1 + matches) + log2(copies)`).
 
-A query has at most 64 notes. The page shows 10 results.
+A query has 6 to 64 notes (the SQLite tokens are 6 notes long). The
+page shows 10 results.
 
 ### Approximate search
 
@@ -224,8 +228,9 @@ On an Apple M4 Max (16 cores, 128 GB RAM):
 - SQLite FTS5 with 4-note tokens, on the same notes: 13 times slower for
   the median query, 937 ms for the worst one (`bench/README.md`).
 - With no server, from S3, the open and the first search of a new
-  visitor: 684 ms on the static index, 1.2 s on SQLite in the browser
-  (`bench/visitor.mjs`; "Version 2 on S3" in `bench/README.md`).
+  visitor: 1.2 s on the static index, 2.8 s on SQLite in the browser
+  (`bench/visitor.mjs`, queries of 6 notes or more; "Version 2 on S3" in
+  `bench/README.md`).
 
 ## API
 

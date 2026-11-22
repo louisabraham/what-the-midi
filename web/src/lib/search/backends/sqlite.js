@@ -80,10 +80,22 @@ export async function sqliteBackend(base, name, { reader, store, prefix = 'sqlit
   const tokens = JSON.parse(meta.tokens);
   const sources = JSON.parse(meta.sources);
   const modes = new Map();
+  // a mode database: {d, w: the token width, short: the lengths of the table short}
+  const openMode = async (mode) => {
+    const d = await open(`${name}-${mode}`);
+    let m = {};
+    try {
+      m = Object.fromEntries((await d.all('SELECT key, value FROM meta')).map((r) => [r.key, r.value]));
+    } catch {
+      // the databases before the table meta: the widths of the files database, short patterns of 1 to w - 1 values
+    }
+    const w = Number(m.token ?? tokens[mode]);
+    return { d, w, short: m.short ? JSON.parse(m.short) : Array.from({ length: w - 1 }, (_, i) => i + 1) };
+  };
   const db = (mode) => {
     if (!tokens[mode]) throw new Error(`no ${mode} mode`);
     if (!modes.has(mode)) {
-      const p = open(`${name}-${mode}`);
+      const p = openMode(mode);
       p.catch(() => modes.delete(mode));
       modes.set(mode, p);
     }
@@ -96,9 +108,9 @@ export async function sqliteBackend(base, name, { reader, store, prefix = 'sqlit
     get bytes() { return opened.reduce((s, d) => s + (d.stats.chunks?.bytes ?? 0), 0); },
   };
 
-  async function findOne(d, mode, values, k, allCap) {
-    const w = tokens[mode];
+  async function findOne({ d, w, short }, mode, values, k, allCap) {
     if (values.length < w) {
+      if (!short.includes(values.length)) throw new Error(`${mode}: no patterns of ${values.length} values in this database`);
       const [row] = await d.all('SELECT files, ids FROM short WHERE p = ?', [hex(values)]);
       if (!row) return { files: 0, ids: [] };
       const ids = varintIds(row.ids);
@@ -119,8 +131,8 @@ export async function sqliteBackend(base, name, { reader, store, prefix = 'sqlit
     stats,
     info: async () => ({ name: meta.name, files: meta.files, notes: meta.notes, modes: Object.keys(tokens) }),
     async find(mode, patterns, { k = 50, allCap = 0 } = {}) {
-      const d = await db(mode);
-      return Promise.all(patterns.map((p) => findOne(d, mode, Uint8Array.from(p), k, allCap)));
+      const m = await db(mode);
+      return Promise.all(patterns.map((p) => findOne(m, mode, Uint8Array.from(p), k, allCap)));
     },
     async families(ids) {
       const missing = [...new Set(ids.filter((id) => !families.has(id)))];

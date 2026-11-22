@@ -7,17 +7,23 @@ opens only the modes it searches:
                           (name, metadata, pitches, ticks, tempo); meta(key, value)
     <name>-<mode>.sqlite  m: FTS5, one row per file (rowid = file id), one token per
                           TOKEN[mode] consecutive values of the mode, 2 hex digits each;
-                          short(p, files, ids): the patterns shorter than a token
+                          short(p, files, ids): some patterns shorter than a token;
+                          meta(key, value): token (the width), short (its lengths)
 
 A query of L >= TOKEN values is the phrase of its L - TOKEN + 1 tokens: a
 phrase matches only consecutive tokens, so it finds the same files as the
-suffix array. The modes with 12 values have longer tokens: a token of 4
-values would be in most files and its list of files would be megabytes.
+suffix array. Tokens are 6 notes long (5 intervals in "transpose", 6
+intervals in "transpose_octave"): a token of 4 notes is in up to 1.2 M files,
+and a phrase reads the list of files of each of its tokens (13.5 MB for Happy
+Birthday in any key, against 170 KB with 6-note tokens). So the page needs
+queries of at least MIN_NOTES notes.
 
-short: for each pattern of 1 to TOKEN - 1 values in the index, the number of
-files and their first K ids (all of them when they are at most SHORT_ALL),
-computed with the summaries of the server (summary.py), so that every
-backend gives the same files. ids: varints, the first id then the differences.
+short: the patterns of the lengths of short_lengths(): the pieces of the
+approximate search (SEED_NOTES notes) and the queries shorter than a token
+("transpose_octave": 6 notes are 5 intervals). For each pattern in the index,
+the number of files and their first K ids (all of them when they are at most
+SHORT_ALL), the same files as the suffix arrays of the server. ids: varints,
+the first id then the differences.
 """
 
 import json
@@ -31,7 +37,10 @@ from .index import MODES, SEP, open_database
 from .static import iter_records, varints
 from .summary import K
 
-TOKEN = {"exact": 4, "octave": 6, "transpose": 3, "transpose_octave": 6}
+TOKEN = {"exact": 6, "octave": 6, "transpose": 5, "transpose_octave": 6}
+MIN_NOTES = 6  # = core.js MIN_QUERY: the page does not search shorter queries
+SEED_NOTES = 4  # = the pieces of the approximate search of core.js
+DOC_BITS = 24  # bits of a file id in the keys of short_rows()
 SHORT_ALL = 5_000  # = core.js SEED_FILES: the approximate search reads all the files of its seeds
 BATCH = 20_000  # rows per transaction
 HEX = np.frombuffer(b"0123456789abcdef", dtype=np.uint8)
@@ -57,25 +66,64 @@ def ids_blob(ids) -> bytes:
 
 
 def mode_texts(db):
-    """(text of the mode, doc_starts, first file id) of each part."""
-    parts = db.parts if hasattr(db, "parts") else [db]
-    return parts
+    """The parts of the index (one part: the database)."""
+    return db.parts if hasattr(db, "parts") else [db]
 
 
-def short_patterns(db, mode: str, length: int) -> np.ndarray:
-    """The distinct patterns of `length` values in the index (rows of uint8)."""
-    found = set()
+def short_lengths(mode: str) -> list[int]:
+    """The lengths (in values) of the patterns of the table short."""
+    values = (lambda notes: notes - 1) if mode.startswith("transpose") else (lambda notes: notes)
+    lengths = {values(SEED_NOTES)} | set(range(values(MIN_NOTES), TOKEN[mode]))
+    assert max(lengths) < TOKEN[mode]
+    return sorted(lengths)
+
+
+def short_rows(db, mode: str, length: int):
+    """(pattern, files, ids) of each pattern of `length` values in the index:
+    the number of files that contain it, and the varints of all their ids
+    when they are at most SHORT_ALL, else of the first K. The files of
+    db.find_files(), from one sort of all the (pattern, file) pairs."""
+    assert 8 * length + DOC_BITS <= 64
+    pairs, offset = [], 0
     for part in mode_texts(db):
         t = np.asarray(part.texts[mode])
+        starts = np.asarray(part.doc_starts)
         n = len(t) - length + 1
-        key = np.zeros(n, dtype=np.int64)
+        key = np.zeros(n, dtype=np.uint64)
         ok = np.ones(n, dtype=bool)
         for j in range(length):
-            key = key * 256 + t[j : j + n]
+            key <<= np.uint64(8)
+            key |= t[j : j + n]
             ok &= t[j : j + n] != SEP
-        found.update(np.unique(key[ok]).tolist())
-    keys = np.array(sorted(found), dtype=np.int64)
-    return np.stack([(keys >> (8 * (length - 1 - j))) & 255 for j in range(length)], axis=1).astype(np.uint8)
+        doc = np.repeat(np.arange(offset, offset + len(starts) - 1, dtype=np.uint32), np.diff(starts))[:n]
+        key = key[ok]
+        key <<= np.uint64(DOC_BITS)
+        key |= doc[ok]
+        del doc, ok
+        pairs.append(key)
+        offset += len(starts) - 1
+    assert offset < 1 << DOC_BITS
+    pairs = np.concatenate(pairs)
+    pairs.sort()
+    pairs = pairs[np.r_[True, pairs[1:] != pairs[:-1]]]
+    pattern = pairs >> np.uint64(DOC_BITS)
+    ids = (pairs & np.uint64((1 << DOC_BITS) - 1)).astype(np.int64)
+    del pairs
+    first = np.flatnonzero(np.r_[True, pattern[1:] != pattern[:-1]])
+    pattern = pattern[first]
+    files = np.diff(np.r_[first, len(ids)])
+    keep = np.where(files <= SHORT_ALL, files, np.minimum(files, K))
+    ids = ids[np.arange(len(ids)) - np.repeat(first, files) < np.repeat(keep, files)]
+    del first
+    group = np.r_[0, np.cumsum(keep)]
+    deltas = np.diff(ids, prepend=0)
+    deltas[group[:-1]] = ids[group[:-1]]
+    data, nbytes = varints(deltas)
+    del ids, deltas
+    bound = np.r_[0, np.cumsum(nbytes)][group]
+    width = 2 * length
+    for g in range(len(pattern)):
+        yield f"{int(pattern[g]):0{width}x}", int(files[g]), data[bound[g] : bound[g + 1]].tobytes()
 
 
 def build_mode(db, out: Path, mode: str, log=print) -> dict:
@@ -83,9 +131,12 @@ def build_mode(db, out: Path, mode: str, log=print) -> dict:
     out.unlink(missing_ok=True)
     con = sqlite3.connect(out, isolation_level=None)
     con.execute("PRAGMA journal_mode = OFF")
+    w, lengths = TOKEN[mode], short_lengths(mode)
+    # first: its page is near the start of the file, read with the schema at open
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value)")
+    con.executemany("INSERT INTO meta VALUES (?, ?)", [("token", w), ("short", json.dumps(lengths))])
     con.execute("CREATE VIRTUAL TABLE m USING fts5(t, content='', columnsize=0)")
     con.execute("CREATE TABLE short (p TEXT PRIMARY KEY, files INTEGER NOT NULL, ids BLOB NOT NULL) WITHOUT ROWID")
-    w = TOKEN[mode]
     file_id = 0
     for part in mode_texts(db):
         text, starts = part.texts[mode], part.doc_starts
@@ -103,20 +154,12 @@ def build_mode(db, out: Path, mode: str, log=print) -> dict:
     con.execute("INSERT INTO m (m) VALUES ('optimize')")
     log(f"  {mode}: optimize {time.time() - t:.0f} s", flush=True)
     t = time.time()
-    rows = 0
-    for length in range(1, w):
-        patterns = short_patterns(db, mode, length)
+    for length in lengths:
         con.execute("BEGIN")
-        for s in range(0, len(patterns), 1000):
-            batch = patterns[s : s + 1000].tolist()
-            first = db.find_files(mode, batch, K)
-            every = db.find_files(mode, batch, 1, all_cap=SHORT_ALL)
-            for p, f, e in zip(batch, first, every):
-                ids = e["ids"] if e["ids"] is not None else f["ids"]
-                con.execute("INSERT INTO short VALUES (?, ?, ?)", (bytes(p).hex(), f["files"], ids_blob(ids)))
+        con.executemany("INSERT INTO short VALUES (?, ?, ?)", short_rows(db, mode, length))
         con.execute("COMMIT")
-        rows += len(patterns)
-    log(f"  {mode}: short, {rows:,} patterns, {time.time() - t:.0f} s", flush=True)
+    rows = con.execute("SELECT COUNT(*) FROM short").fetchone()[0]
+    log(f"  {mode}: short, {rows:,} patterns of {lengths} values, {time.time() - t:.0f} s", flush=True)
     con.execute("VACUUM")
     con.close()
     return {"mode": mode, "seconds": round(time.time() - started), "bytes": out.stat().st_size, "short": rows}

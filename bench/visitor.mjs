@@ -53,7 +53,9 @@ const notesOf = (phrase) => {
   const hex = (t, i) => parseInt(t.slice(2 * i, 2 * i + 2), 16);
   return [0, 1, 2, 3].map((i) => hex(tokens[0], i)).concat(tokens.slice(1).map((t) => hex(t, 3)));
 };
-const queries = JSON.parse(readFileSync(a.queries, 'utf8')).map((q) => notesOf(q.phrase).join(' '));
+// the page searches only queries of MIN_QUERY notes or more
+const { MIN_QUERY } = await import('../web/src/lib/search/core.js');
+const queries = JSON.parse(readFileSync(a.queries, 'utf8')).map((q) => notesOf(q.phrase)).filter((n) => n.length >= MIN_QUERY).map((n) => n.join(' '));
 const backends = ['server', 'static', 'sqlite'].filter((id) => a[id]);
 const self = fileURLToPath(import.meta.url);
 const pct = (x, p) => [...x].sort((u, v) => u - v)[Math.min(x.length - 1, Math.floor(p * x.length))];

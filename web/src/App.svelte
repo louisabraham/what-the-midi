@@ -1,6 +1,6 @@
 <script>
   import { BACKENDS } from './lib/search/backends/index.js';
-  import { search } from './lib/search/core.js';
+  import { MIN_QUERY, search } from './lib/search/core.js';
   import { midiToName, parseQuery } from './lib/notes.js';
   import Piano from './lib/Piano.svelte';
   import { playNotes } from './lib/player.js';
@@ -23,6 +23,7 @@
 
   let data = $state(null);
   let error = $state(null);
+  let few = $state(0); // the notes of a query shorter than MIN_QUERY
   let loading = $state(false);
   let info = $state(null);
   let opened = $state(null); // {ms} or {error}
@@ -63,11 +64,17 @@
     const rid = ++requestId;
     if (!q.trim()) {
       data = error = null;
+      few = 0;
       return;
     }
     loading = true;
     try {
       const notes = parseQuery(q);
+      few = notes.length < MIN_QUERY ? notes.length : 0;
+      if (few) {
+        data = error = null;
+        return;
+      }
       const { backend } = await backendOf(id);
       const before = { ...backend.stats };
       const count = (r) => ({
@@ -150,7 +157,7 @@
       </div>
       <p id="help" class="help">
         Note names (middle C = C4, sharps C#4, flats Bb3) or MIDI numbers (60).
-        Without an octave number, the note closest to the previous one.
+        Without an octave number, the note closest to the previous one. At least {MIN_QUERY} notes.
       </p>
     </form>
 
@@ -169,6 +176,8 @@
 
     {#if error}
       <p class="error" role="alert">{error.message}</p>
+    {:else if few}
+      <p class="help" role="status">At least {MIN_QUERY} notes: {MIN_QUERY - few} more.</p>
     {:else if queryNotes.length}
       <div class="query">
         <Score notes={queryNotes} />

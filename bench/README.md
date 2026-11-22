@@ -29,8 +29,9 @@ warm, 117 to 145 ms for a new visitor, $5.80 per month up to 8.4 M searches.
 
 **Version 2, the search of the page on S3** (9.2 M voices, 2.17 G notes, 4
 modes, with the records of the results): open and first search of a new
-visitor in 684 ms on the static index (167 GB) and 1.2 s on SQLite in
-the browser (21 GB). The 3 backends give the same results.
+visitor in 1.2 s on the static index (167 GB) and 2.8 s on SQLite in
+the browser (27 GB), for queries of 6 notes or more. The 3 backends give
+the same results.
 
 ## Method
 
@@ -470,28 +471,40 @@ only the count.
 
 | | Static index | SQLite in browser |
 | --- | --- | --- |
-| On S3 | 166.7 GB, 634 objects: about 39.5 GB per mode, 9.0 GB shared (text, docs, records) | 21.3 GB: 3.5 to 5.4 GB per mode, 2.0 GB of records |
-| Build | 3.9 h for the 4 modes with the upload (`--upload`), 44 GB of RAM | 18 to 40 min per mode, 3 min for the records |
-| Upload | during the build (14 MB/s) | 5 to 11 min per database |
+| On S3 | 166.7 GB, 634 objects: about 39.5 GB per mode, 9.0 GB shared (text, docs, records) | 27.4 GB: 5.2 to 8.8 GB per mode, 2.0 GB of records |
+| Build | 3.9 h for the 4 modes with the upload (`--upload`), 44 GB of RAM | 33 to 43 min per mode, 2 min for the records |
+| Upload | during the build (14 MB/s) | 3 to 12 min per database |
 
-The storage costs about $4.00 per month for the static index and $0.51
+The storage costs about $4.00 per month for the static index and $0.66
 for SQLite (S3 Standard, $0.024 per GB per month).
 
 **Same results:** `bench/parity.mjs` on the server (`data/db-all`), the
-static index and SQLite on S3: 286 searches (13 tunes and 60 queries of
-`all-queries.json`, in the 4 modes), 0 different.
+static index and SQLite on S3: 152 searches (9 tunes and the 29 queries
+of 6 notes or more among the first 60 of `all-queries.json`, in the 4
+modes), 0 different. (21 November, with 4-note tokens and queries of 1
+note or more: 286 searches, 0 different.)
 
 **New visitors** (`bench/visitor.mjs`): 20 visitors per backend, each a
 new Node process (empty caches, new connections), open, then 2 searches
-of `all-queries.json` (exact, then ignore octave):
+of 6 notes or more of `all-queries.json` (exact, then ignore octave),
+with the approximate search when the exact one finds fewer than 10 files
+(22 November, 6-note tokens):
 
 | Backend | Open | Open + 1st search (p90) | 2nd search (p90) | GETs, bytes per visitor |
 | --- | --- | --- | --- | --- |
-| Server (on this computer) | 13 ms | 18 ms (27 ms) | 4 ms (100 ms) | 5 requests, 0.13 MB |
-| Static index | 183 ms | **684 ms** (822 ms) | **405 ms** (678 ms) | 52, 0.75 MB |
-| SQLite in browser | 460 ms | 1,232 ms (2,695 ms) | 655 ms (3,462 ms) | 60, 2.2 MB |
+| Server (on this computer) | 13 ms | 37 ms (59 ms) | 4 ms (99 ms) | 6 requests, 0.86 MB |
+| Static index | 210 ms | **1,194 ms** (1,373 ms) | **481 ms** (756 ms) | 126, 1.5 MB |
+| SQLite in browser | 640 ms | 2,796 ms (3,279 ms) | 1,080 ms (5,726 ms) | 169, 4.7 MB |
 
-- **The static index is 1.8 times faster than SQLite for a new visitor**,
+On 21 November, with the queries of 1 note or more (a sixth of them have
+4 notes) and 4-note tokens: static index 684 ms (p90 822 ms), SQLite
+1,232 ms (p90 2,695 ms). The long queries are slower on every backend:
+the static index did not change and went from 684 to 1,194 ms. For SQLite
+with the same queries before and after the 6-note tokens, see
+`bench/first-results.mjs` below. Opening the "exact" database now reads
+a manifest of 3.0 MB instead of 1.8 MB (one GET, about 70 ms more).
+
+- **The static index is 2.3 times faster than SQLite for a new visitor**,
   with 3 times fewer bytes. Its open reads the manifest and the root of
   each tree; a search reads 2 rounds of nodes, then the docs and the
   records of the results.
@@ -503,8 +516,8 @@ of `all-queries.json` (exact, then ignore octave):
   before, so one statement makes one GET at a time (288 GETs, 15.2 s).
   With 8 ranges, the GETs run 8 at a time, for the same bytes: the search
   went from 17.3 s to 3.7 s in Node, and from about 20 s to 4.1 s in
-  Chromium (static index: 1.6 s). The new visitors above went from 2,365
-  ms (p90 6,308 ms) to 1,232 ms (p90 2,695 ms). Read-ahead 16 of the
+  Chromium (static index: 1.6 s). The new visitors of 21 November went
+  from 2,365 ms (p90 6,308 ms) to 1,232 ms (p90 2,695 ms). Read-ahead 16 of the
   reader instead: 9.1 s and 124 MB, because it GETs whole chunks.
 - **In a browser,** S3 gives at most 6 connections (HTTP/1.1), so the
   searches with many GETs are slower than in Node. The approximate search
@@ -512,6 +525,39 @@ of `all-queries.json` (exact, then ignore octave):
   backend): static 5.7 s (129 GETs, 1.8 MB), SQLite 2.0 s (145 GETs, 4.4
   MB; 3.9 s before the 8 ranges), server 64 ms. In Node, static takes 1.1 s for the same search. A
   CDN with HTTP/2 (CloudFront, R2) removes the limit of 6 connections.
+- **6-note tokens** (22 November): the databases "exact" and "any key"
+  had tokens of 4 notes (4 pitches, 3 intervals), now 6 (6 pitches, 5
+  intervals). A phrase reads the doclist of each of its tokens, and a
+  4-note token is in up to 1.2 M files. With 6 notes, "any key" has 147 M
+  distinct tokens instead of 3.4 M, but FTS5 finds a token in a b-tree of
+  about the same depth. The databases are 1.7 times larger on S3 (exact
+  5.15 to 8.77 GB, any key 3.54 to 6.04 GB). A query needs 6 notes or
+  more; the table `short` keeps the 4-note patterns (27.1 M in exact, 3.4
+  M in any key) for the approximate search, so its results do not
+  change. `bench/first-results.mjs`: 41 searches per mode (the queries of
+  6 notes or more, and Happy Birthday), each in a new Node process, time
+  to the exact results that the page shows first:
+
+  | Mode | Tokens | p50 | p90 | Max | Bytes p50 | With the approximate results, p50 / p90 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Exact | 4 notes | 1,989 ms | 3,344 ms | 6,290 ms | 1.6 MB | 2,825 / 4,504 ms |
+  | Exact | 6 notes | **1,352 ms** | **2,534 ms** | 3,645 ms | 0.8 MB | 2,647 / 3,773 ms |
+  | Any key | 4 notes | 3,396 ms | 13,364 ms | 25,910 ms | 3.1 MB | 3,914 / 14,185 ms |
+  | Any key | 6 notes | **1,621 ms** | **3,368 ms** | 13,889 ms | 1.3 MB | 3,266 / 5,173 ms |
+
+  The 4-note times were measured while the 6-note databases were built
+  on the same computer (`bench/results/first-results-*.json`). Happy
+  Birthday (any key): 5.9 s to 3.4 s in Node, 342 to 87 GETs, 14.9 to 3.0
+  MB; in Chromium, 4.1 s to 2.9 s (static index: 2.1 s).
+  - Now the 7 tokens of Happy Birthday cost about 4 GETs each, one after
+    the other: about 1.5 s. A query per token first, all at once, does
+    not help: the reader ran the 7 lookups one after the other too (27
+    GETs in 1.7 s).
+  - The slowest search is 3 equal notes, then 9 equal notes 35
+    semitones higher (any key, 527 files): its phrase has the token "6
+    equal notes" 4 times, a token of very many files, and FTS5 reads its doclist at
+    each file of the other tokens: 820 GETs, 9.4 MB, 13.9 s (24.1 s with
+    4-note tokens).
 
 ## Cloudflare D1: the FTS5 database behind a Worker
 
@@ -636,6 +682,7 @@ sqlite-convert -db data/sqlite-all/what-the-midi-all-exact.sqlite -to s3://<buck
 uv run what-the-midi serve data/db-all
 node bench/parity.mjs --server http://127.0.0.1:8765 --static https://<host>/static/v2/all --sqlite https://<host> --db what-the-midi-all
 node bench/visitor.mjs --server http://127.0.0.1:8765 --static https://<host>/static/v2/all --sqlite https://<host> --db what-the-midi-all --out bench/results/visitor-s3-all.json
+node bench/first-results.mjs --sqlite https://<host> --db what-the-midi-all --out bench/results/first-results-6note.json
 ```
 
 Cloudflare D1 (`d1/`; the Worker is deployed with `WRITES = true` and the
