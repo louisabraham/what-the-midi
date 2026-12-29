@@ -64,7 +64,7 @@ def expected(melodies, names, k):
     return rows
 
 
-def run_node(out, rows, tmp_path, k):
+def run_node(out, rows, tmp_path, k, options=None):
     queries = tmp_path / "queries.json"
     queries.write_text(json.dumps(rows))
     script = f"""
@@ -79,7 +79,7 @@ def run_node(out, rows, tmp_path, k):
             await f.read(b, 0, n, off); await f.close(); return b;
           }},
         }};
-        const ix = await StaticIndex.open(store);
+        const ix = await StaticIndex.open(store, {json.dumps(options or {})});
         const out = [];
         for (const q of JSON.parse(readFileSync({json.dumps(str(queries))}, 'utf8'))) {{
           const r = await ix.find(q.mode, q.notes, {k});
@@ -94,12 +94,12 @@ def run_node(out, rows, tmp_path, k):
     return json.loads(run.stdout)
 
 
-def check(src, out, melodies, tmp_path, k):
+def check(src, out, melodies, tmp_path, k, options=None):
     names = names_of(src)
     rows = expected(melodies, names, k)
     assert sum(r["files"] > 0 for r in rows) > 300
     assert sum(r["twice"] for r in rows) > 5  # dupo is checked
-    got = run_node(out, rows, tmp_path, k)
+    got = run_node(out, rows, tmp_path, k, options)
     for want, r in zip(rows, got["out"]):
         assert (r["matches"], r["files"], r["ids"]) == (want["matches"], want["files"], want["ids"]), want
         assert r["all"]["files"] == want["files"] or (r["all"]["ids"] is None and want["files"] > 6), want
@@ -121,6 +121,7 @@ def test_reader_equals_brute_force(tmp_path, db_dir, melodies, leaf, fanout, key
     build(db_dir, out, leaf=leaf, fanout=fanout, key_min=key_min, part_bytes=part_bytes, k=k, progress=False)
     assert set(json.loads((out / "manifest.json").read_text())["modes"]) == set(MODES)
     check(db_dir, out, melodies, tmp_path, k)
+    check(db_dir, out, melodies, tmp_path, k, {"cacheBytes": 0})  # each new entry removes the others
 
 
 def test_two_parts_and_groups(tmp_path, two_parts, melodies, monkeypatch):

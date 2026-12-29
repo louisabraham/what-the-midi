@@ -143,6 +143,11 @@ The times are to the first results, without the approximate search. Version
   | any octave (12) | 1,440 ms (1,748 ms) | 576 ms (625 ms) |
   | any key (12) | 1,259 ms (1,781 ms) | 584 ms (677 ms) |
 
+- **Memory of the reader:** 72 searches (24 queries in the 3 modes, full
+  index, Node) kept 1,145 MB, because each key of a node was one array and
+  nothing was removed. Now the keys of a node are in one array, and the cache
+  keeps 16 MB of the bytes read (`CACHE_BYTES`): 124 MB, for 5% more GETs and
+  11% more bytes than with no limit.
 - **Not measured:** the cache on a domain. From the Cloudflare docs: the
   free plan caches files of up to 512 MB, and `.bin` files by default. The
   part files are 256 MiB. "Origin Range Requests", a setting in a Cache

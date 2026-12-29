@@ -27,6 +27,42 @@ const UNKNOWN = 2;
 const SEP = 255;
 const FORMAT = 'what-the-midi-static';
 const VERSION = 3;
+const CACHE_BYTES = 16e6; // bytes read (compressed) that the cache keeps
+
+/**
+ * A cache with a limit on the total size of its entries. The entry with the
+ * oldest use goes first; the newest entry always stays.
+ */
+class Cache {
+  constructor(max) {
+    this.max = max;
+    this.size = 0;
+    this.map = new Map(); // in order of use
+  }
+
+  get(key) {
+    const e = this.map.get(key);
+    if (!e) return undefined;
+    this.map.delete(key);
+    this.map.set(key, e);
+    return e.value;
+  }
+
+  set(key, value, size) {
+    this.delete(key);
+    this.map.set(key, { value, size });
+    this.size += size;
+    for (const k of this.map.keys()) {
+      if (this.size <= this.max || k === key) break;
+      this.delete(k);
+    }
+  }
+
+  delete(key) {
+    this.size -= this.map.get(key)?.size ?? 0;
+    this.map.delete(key);
+  }
+}
 
 /** A node of the index: raw deflate (static.py deflate()). */
 async function inflate(b) {
@@ -77,18 +113,21 @@ function u32(bytes, off, n) {
   return new Uint32Array(bytes.slice(off, off + 4 * n).buffer);
 }
 
-/** The keys of a node: c[i] values of the key before, then len[i] values from the node. */
+/**
+ * The keys of a node: c[i] values of the key before, then len[i] values from
+ * the node. Key i is b[at[i]] to b[at[i + 1] - 1]: one array for all the
+ * keys, because one array per key takes 10 times more memory.
+ */
 function keys(bytes, off, n, c, len) {
-  const out = new Array(n);
-  let prev = new Uint8Array(0);
+  const at = new Uint32Array(n + 1);
+  for (let i = 0; i < n; i++) at[i + 1] = at[i] + c[i] + len[i];
+  const b = new Uint8Array(at[n]);
   for (let i = 0; i < n; i++) {
-    const k = new Uint8Array(c[i] + len[i]);
-    k.set(prev.subarray(0, c[i]));
-    k.set(bytes.subarray(off, off + len[i]), c[i]);
+    if (c[i]) b.copyWithin(at[i], at[i - 1], at[i - 1] + c[i]);
+    b.set(bytes.subarray(off, off + len[i]), at[i] + c[i]);
     off += len[i];
-    out[i] = prev = k;
   }
-  return [out, off];
+  return [{ b, at }, off];
 }
 
 function varint(b, at) {
@@ -149,13 +188,13 @@ function leafNode(b, first, idBytes, octave) {
   return { n, first, ids, off, dup, dupo, keys: keys(b, o, n, c, len)[0] };
 }
 
-/** Compares the suffix that starts with key to the query, on the first q.length values. */
-function cmp(key, q) {
-  const n = Math.min(key.length, q.length);
+/** Compares the suffix that starts with b[from] to b[to - 1] to the query, on the first q.length values. */
+function cmp(b, from, to, q) {
+  const n = Math.min(to - from, q.length);
   for (let i = 0; i < n; i++) {
-    if (key[i] !== q[i]) return key[i] < q[i] ? LESS : GREATER;
+    if (b[from + i] !== q[i]) return b[from + i] < q[i] ? LESS : GREATER;
   }
-  return key.length >= q.length ? EQUAL : UNKNOWN;
+  return to - from >= q.length ? EQUAL : UNKNOWN;
 }
 
 /** The values of a mode from the exact text t (n values; t has one more byte for the intervals). */
@@ -179,19 +218,17 @@ const SMALLEST = (lists, k) => {
 };
 
 export class StaticIndex {
-  constructor(store, prefix) {
+  constructor(store, prefix, cacheBytes = CACHE_BYTES) {
     this.store = store;
     this.prefix = prefix ? prefix.replace(/\/*$/, '/') : '';
-    this.nodes = new Map(); // "mode/level/index" -> Promise of a node
-    this.roots = new Map();
-    this.docBlocks = new Map();
-    this.recordCache = new Map();
+    this.roots = new Map(); // always kept: one per mode
+    this.cache = new Cache(cacheBytes); // nodes, blocks of docs entries, records
     this.stats = { requests: 0, bytes: 0, rounds: 0, checks: 0 };
   }
 
   /** Reads manifest.json and the root of the exact mode (1 round of 2 GETs). */
-  static async open(store, { prefix = '' } = {}) {
-    const ix = new StaticIndex(store, prefix);
+  static async open(store, { prefix = '', cacheBytes } = {}) {
+    const ix = new StaticIndex(store, prefix, cacheBytes);
     const [m] = await ix.round([ix.get('manifest.json')]);
     ix.m = JSON.parse(new TextDecoder().decode(m));
     if (ix.m.format !== FORMAT || ix.m.version !== VERSION) {
@@ -229,6 +266,17 @@ export class StaticIndex {
     return out;
   }
 
+  /** The promise of load(), from the cache if it is there. size: the bytes that load() reads. */
+  cached(key, size, load) {
+    let p = this.cache.get(key);
+    if (!p) {
+      p = load();
+      p.catch(() => this.cache.delete(key));
+      this.cache.set(key, p, size);
+    }
+    return p;
+  }
+
   root(mode) {
     if (!this.m.modes[mode]) throw new Error(`this index has no ${mode} mode`);
     let p = this.roots.get(mode);
@@ -261,16 +309,11 @@ export class StaticIndex {
   /** Child i of an internal node; its nodes are at level `level` of the mode. */
   child(mode, node, i, level) {
     const index = node.first + i;
-    const id = `${mode}/${level}/${index}`;
-    let p = this.nodes.get(id);
-    if (!p) {
+    return this.cached(`${mode}/${level}/${index}`, node.size[i], async () => {
       const { levels, octave, id_bytes: idBytes } = this.m.modes[mode];
-      p = this.range(levels[level].parts[node.part[i]], node.off[i], node.size[i]).then(inflate).then((b) =>
-        level === 0 ? leafNode(b, index * this.m.leaf, idBytes, octave) : internalNode(b, octave));
-      p.catch(() => this.nodes.delete(id));
-      this.nodes.set(id, p);
-    }
-    return p;
+      const b = await inflate(await this.range(levels[level].parts[node.part[i]], node.off[i], node.size[i]));
+      return level === 0 ? leafNode(b, index * this.m.leaf, idBytes, octave) : internalNode(b, octave);
+    });
   }
 
   /**
@@ -279,7 +322,8 @@ export class StaticIndex {
    * the docs entry of the file gives the start of the file in the text.
    */
   compare(mode, node, i, q, checked) {
-    const r = cmp(node.keys[i], q);
+    const { b, at } = node.keys;
+    const r = cmp(b, at[i], at[i + 1], q);
     if (r !== UNKNOWN) return r;
     const id = node.pos ? `p${node.pos[i]}` : `f${node.ids[i]}+${node.off[i]}`;
     let p = checked.get(id);
@@ -289,7 +333,8 @@ export class StaticIndex {
         const pos = node.pos ? node.pos[i] : (await this.docs([node.ids[i]]))[0].start + node.off[i];
         const n = Math.min(q.length + 1, this.m.notes - pos);
         const [t] = await this.round([this.bytes('text', pos, n)]);
-        const v = cmp(modeValues(t, mode, Math.min(q.length, n)), q);
+        const values = modeValues(t, mode, Math.min(q.length, n));
+        const v = cmp(values, 0, values.length, q);
         return v === UNKNOWN ? LESS : v; // a suffix shorter than the query comes first
       })();
       checked.set(id, p);
@@ -426,35 +471,38 @@ export class StaticIndex {
   async docs(ids) {
     const BLOCK = 256;
     const total = this.m.files + 1; // one more entry: the end of the last record
-    const blocks = [...new Set(ids.flatMap((id) => [Math.floor(id / BLOCK), Math.floor((id + 1) / BLOCK)]))];
-    await this.round(blocks.map((b) => {
-      let p = this.docBlocks.get(b);
-      if (!p) {
-        const n = Math.min(BLOCK, total - b * BLOCK);
-        p = this.bytes('docs', b * BLOCK * 16, n * 16).then((raw) => new DataView(raw.buffer, raw.byteOffset, raw.length));
-        p.catch(() => this.docBlocks.delete(b));
-        this.docBlocks.set(b, p);
-      }
-      return p;
+    const numbers = [...new Set(ids.flatMap((id) => [Math.floor(id / BLOCK), Math.floor((id + 1) / BLOCK)]))];
+    const views = await this.round(numbers.map((k) => {
+      const size = Math.min(BLOCK, total - k * BLOCK) * 16;
+      return this.cached(`docs/${k}`, size, async () => {
+        const raw = await this.bytes('docs', k * BLOCK * 16, size);
+        return new DataView(raw.buffer, raw.byteOffset, raw.length);
+      });
     }));
-    const entry = async (id) => {
-      const v = await this.docBlocks.get(Math.floor(id / BLOCK));
+    const blocks = new Map(numbers.map((k, j) => [k, views[j]]));
+    const entry = (id) => {
+      const v = blocks.get(Math.floor(id / BLOCK));
       const o = (id % BLOCK) * 16;
       return { start: v.getUint32(o, true), family: v.getUint32(o + 4, true), record: Number(v.getBigUint64(o + 8, true)) };
     };
-    return Promise.all(ids.map(async (id) => ({ ...(await entry(id)), end: (await entry(id + 1)).record })));
+    return ids.map((id) => ({ ...entry(id), end: entry(id + 1).record }));
   }
 
   /** The records of file ids (1 round for the docs entries, 1 for the records). */
   async records(ids) {
-    const missing = [...new Set(ids.filter((id) => !this.recordCache.has(id)))];
+    const found = new Map(ids.map((id) => [id, this.cache.get(`record/${id}`)]));
+    const missing = [...found.keys()].filter((id) => !found.get(id));
     if (missing.length) {
       const entries = await this.docs(missing);
       const raws = await this.round(entries.map((e) => this.bytes('records', e.record, e.end - e.record)));
       const records = await Promise.all(raws.map(inflate)); // each record is compressed alone
-      missing.forEach((id, j) => this.recordCache.set(id, parseRecord(records[j], id, entries[j].family, this.m.sources)));
+      missing.forEach((id, j) => {
+        const r = parseRecord(records[j], id, entries[j].family, this.m.sources);
+        found.set(id, r);
+        this.cache.set(`record/${id}`, r, raws[j].length);
+      });
     }
-    return ids.map((id) => this.recordCache.get(id));
+    return ids.map((id) => found.get(id));
   }
 }
 
