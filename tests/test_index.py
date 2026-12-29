@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from tests.conftest import write_midi
-from whatthemidi.index import MODES, encode_query, mode_name
+from whatthemidi.index import MODES, encode_query, mode_name, octave_shifts
 from whatthemidi.midi import parse_midi
 
 
@@ -15,12 +15,13 @@ def brute_force(melodies, query, octave, transpose):
     for name, pitches in melodies.items():
         for i in range(len(pitches) - k + 1):
             diff = [w - q for w, q in zip(pitches[i : i + k], query)]
-            if not transpose:
-                ok = all(d % 12 == 0 for d in diff) if octave else all(d == 0 for d in diff)
-            elif octave:
-                ok = all((d - diff[0]) % 12 == 0 for d in diff)
+            same = all(d == diff[0] for d in diff)  # the query moved by diff[0]
+            if transpose:  # any key: "octave" changes nothing
+                ok = same
+            elif octave:  # the whole query moved by whole octaves
+                ok = same and diff[0] % 12 == 0
             else:
-                ok = all(d == diff[0] for d in diff)
+                ok = all(d == 0 for d in diff)
             if ok:
                 found.add((name, i))
     return found
@@ -133,10 +134,17 @@ def test_context_bounds(db):
 def test_encode_query():
     q = [60, 64, 62, 74]
     assert list(encode_query(q, "exact")) == q
-    assert list(encode_query(q, "octave")) == [0, 4, 2, 2]
+    assert list(encode_query(q, "octave")) == q  # searched at each octave shift
     assert list(encode_query(q, "transpose")) == [127 + 4, 127 - 2, 127 + 12]
-    assert list(encode_query(q, "transpose_octave")) == [4, 10, 0]
-    assert mode_name(octave=True, transpose=True) == "transpose_octave"
+    assert mode_name(octave=True, transpose=True) == "transpose"
+    assert mode_name(octave=True, transpose=False) == "octave"
+
+
+def test_octave_shifts():
+    assert octave_shifts([60, 64]) == [-60, -48, -36, -24, -12, 0, 12, 24, 36, 48, 60]
+    assert octave_shifts([0, 127]) == [0]
+    assert octave_shifts([11, 120]) == [0]
+    assert octave_shifts([12, 115]) == [-12, 0, 12]
 
 
 def test_parse_midi_melody(tmp_path):

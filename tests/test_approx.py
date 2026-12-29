@@ -25,12 +25,25 @@ def test_align_wrong_note():
     assert skipped == 1 and matched == [0, 1, 3, 4, 5]
 
 
-def test_align_transposed_and_octave():
+def test_align_shifted():
     window = np.array([65, 67, 56, 69, 70])  # [60, 62, 64, 65] + 5, with an extra note
-    *_, matched, _ = approx.align(window, [60, 62, 64, 65], transpose=True, shift=5)
+    *_, matched, _ = approx.align(window, [60, 62, 64, 65], shift=5)
     assert matched == [0, 1, 3, 4]
-    *_, matched, _ = approx.align(window, [53, 55, 57, 58], octave=True)  # one octave lower
+    *_, matched, _ = approx.align(window, [53, 55, 57, 58], shift=12)  # one octave lower
     assert matched == [0, 1, 3, 4]
+    assert approx.align(window, [53, 55, 57, 58]) is None
+
+
+def test_approximate_search_octave(db, melodies):
+    """"octave": the query one octave lower, with a note missing in the file."""
+    name = next(n for n, p in melodies.items() if len(p) >= 30 and min(p) >= 12)
+    melody = melodies[name]
+    query = [p - 12 for p in melody[10:12] + melody[13:21]]
+    doc = db.names.index(name)
+    assert doc in approx.search(db, query, octave=True)
+    assert doc not in approx.search(db, query)
+    moved = [query[0] + 7] + [p + 7 for p in query[1:]]  # another key: not an octave shift
+    assert doc not in approx.search(db, moved, octave=True)
 
 
 def test_approximate_search_finds_inserted_notes(db, melodies):

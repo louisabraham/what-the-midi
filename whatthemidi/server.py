@@ -7,7 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .index import MAX_CONTEXT, MAX_LIMIT, MAX_QUERY_NOTES, MODES, Database, MultiDatabase, open_database
+from .index import MAX_CONTEXT, MAX_LIMIT, MAX_QUERY_NOTES, SEARCH_MODES, Database, MultiDatabase, open_database
 from .notes import NoteError, midi_to_name, parse_query
 from .summary import FILES_CAP, K
 
@@ -43,7 +43,7 @@ async def stats(request):
     return web.json_response({
         "files": db.meta["files"],
         "notes": db.meta["notes"],
-        "modes": list(MODES),
+        "modes": list(SEARCH_MODES),
         "max_query_notes": MAX_QUERY_NOTES,
         "max_limit": MAX_LIMIT,
     })
@@ -88,7 +88,7 @@ async def context(request):
 
 # ---------------------------------------------------------------- primitives of the web app
 # The search runs in the browser (web/src/lib/search/core.js) on the same
-# primitives for every backend: this server, the static index, SQLite.
+# primitives for every backend: this server and the static index.
 
 
 async def _body(request):
@@ -102,7 +102,7 @@ async def info(request):
     db = request.app[DB]
     return web.json_response({
         "name": request.app[NAME], "files": db.meta["files"], "notes": db.meta["notes"],
-        "modes": list(MODES), "cap": MAX_QUERY_NOTES, "k": K, "files_cap": FILES_CAP,
+        "modes": list(SEARCH_MODES), "cap": MAX_QUERY_NOTES, "k": K, "files_cap": FILES_CAP,
     })
 
 

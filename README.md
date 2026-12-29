@@ -37,62 +37,51 @@ almost identical melodies, and builds the index (`--limit 100000`: the
 Frontend development: run `serve` on port 8765, then `npm run dev` in
 `web/`. Vite sends `/api` requests to the server.
 
-### One page, 3 backends
+### One page, 2 backends
 
 The page has a switch, "Search on": the same search, the same results,
-from 3 backends. The search runs in the page (`web/src/lib/search/`); a
-backend gives only 4 primitives: the number of files and the first files
-that contain a pattern, all the files of a rare pattern, the family of a
-file, and the record of a file (name, metadata, notes, ticks, tempo).
+from 2 backends, both on suffix arrays. The search runs in the page
+(`web/src/lib/search/`); a backend gives only 4 primitives: the number of
+files and the first files that contain a pattern, all the files of a rare
+pattern, the family of a file, and the record of a file (name, metadata,
+notes, ticks, tempo).
 
 | Backend | Where the data is | Build |
 | --- | --- | --- |
 | Server | `what-the-midi serve`: suffix arrays in memory | `index` or `collect/run.py build`, then `summarize` |
 | Static index | a bucket or a CDN, read with range GETs, no server | `what-the-midi static data/db data/static` |
-| SQLite in browser | a bucket, read by the reduck-sqlite reader (SQLite in WebAssembly), no server | `what-the-midi sqlite data/db data/sqlite --name <name>`, then `sqlite-convert` |
 
 ```sh
-uv run what-the-midi static data/db data/static       # 4 modes; --modes exact to build one at a time
+uv run what-the-midi static data/db data/static       # 2 trees; --modes exact to build one at a time
 uv run what-the-midi serve-static data/static         # a local copy, port 8766 (or: aws s3 sync to a bucket)
-uv run what-the-midi static data/db data/static --upload s3://<bucket>/static/v2/all   # sends and deletes each part: less disk
-uv run what-the-midi sqlite data/db data/sqlite --name what-the-midi-dev
-sqlite-convert -db data/sqlite/what-the-midi-dev-exact.sqlite -to file://$PWD/data/sqlite-store -id what-the-midi-dev-exact -preset reader
-uv run what-the-midi serve-static data/sqlite-store --port 8768
-# http://127.0.0.1:8765/?backend=static&static=<url>  or  ?backend=sqlite&sqlite=<url>&db=<name>
-node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static --sqlite data/sqlite-store --db what-the-midi-dev
+uv run what-the-midi static data/db data/static --upload s3://<bucket>/static/v3/all   # sends and deletes each part: less disk
+# http://127.0.0.1:8765/?backend=static&static=<url>
+node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static
 ```
 
-The page takes its default URLs from `web/.env.local` (not in git):
-`VITE_STATIC_URL`, `VITE_SQLITE_BASE` and `VITE_SQLITE_DB`.
+The page takes the default URL of the static index from `VITE_STATIC_URL`
+in `web/.env.local` (not in git).
 
 - **Same results:** the files are numbered in rank order (most copies
   first), so the results of a search are the first files that contain
   it, on every backend. The files of one family (near copies, excerpts,
   other keys) show as one result. `bench/parity.mjs` runs the same
   searches on the backends and compares every field.
-- **Static index (`whatthemidi/static.py`):** one tree per mode over the
-  suffix array, a shared text, and a record per file. The nodes on the
-  way down hold the number of files and the 50 first files of each
-  child, so a search reads 2 rounds of GETs, then the records of the
-  results. About 18 bytes per note and mode: 167 GB for the 4 modes of
-  the full collection, 9 GB of it shared by the modes (text, docs,
-  records), in files of 256 MiB (a CDN caches them). Build: 3.9 h for
-  the 4 modes, 44 GB of RAM; `--upload` sends each part during the build.
-- **SQLite in browser (`whatthemidi/sqlite_export.py`):** one FTS5
-  database per mode, with tokens of 6 notes (5 intervals in "any key"),
-  a table of the 4-note patterns for the approximate search, and a
-  database of the records. 27.4 GB on S3 for the full collection (25.4 GB
-  for the 4 modes, 2.0 GB of records); 33 to 43 min to build each mode.
-  FTS5 reads the list of files of each token of a phrase, and a 4-note
-  token is in up to 1.2 M files: with 6-note tokens, Happy Birthday (any
-  key) reads 3.0 MB instead of 14.9 MB. So a query needs at least 6
-  notes. The page reads a phrase in 8 ranges of file ids at the same
-  time, so that the GETs of a long doclist run in parallel. The
-  reader is a private package of reduck-sqlite: Vite takes it from
-  `../reduck-sqlite/reader` (`READER=`), and without it the page has no
-  SQLite backend.
-- The page shows the number of files, not of matches: FTS5 cannot count
-  the matches.
+- **Static index (`whatthemidi/static.py`, version 3):** a tree over the
+  suffix array of "exact" and one of "any key", a shared text, and a
+  record per file. The nodes on the way down hold the number of files
+  and the 50 first files of each child, so a search reads 2 rounds of
+  GETs, then the records of the results. "Any octave" makes the search
+  of the exact tree once per octave shift, at the same time; one more
+  byte per note in the exact tree (`dupo`) counts a file with the melody
+  at 2 octaves once. Each node is compressed with deflate, and a leaf
+  stores the file of each suffix and its start in the file, not its
+  position in the whole text; each record is compressed alone too. About
+  8.7 bytes per note and tree: 42.8 GB for the full collection (19.0 GB
+  exact, 18.9 GB any key, 4.9 GB of text, docs and records), in files of
+  256 MiB (a CDN caches them).
+  Version 2 had 4 trees of 18 bytes per note: 167 GB. Build: 57 min, 47
+  GB of RAM; `--upload` sends each part during the build.
 
 Tests: `uv run pytest`.
 
@@ -132,18 +121,24 @@ notes in a query.
 ### Index
 
 All the melodies go in one array of notes, with a separator after each
-file. We build 4 texts over this array, one for each search mode:
+file. We build 2 texts over this array:
 
-| Mode                      | Value at note `i`              |
-| ------------------------- | ------------------------------ |
-| exact                     | `pitch[i]`                     |
-| ignore octave             | `pitch[i] % 12`                |
-| any key (transposition)   | `pitch[i+1] - pitch[i] + 127`  |
-| any key and ignore octave | `(pitch[i+1] - pitch[i]) % 12` |
+| Text      | Value at note `i`             |
+| --------- | ----------------------------- |
+| exact     | `pitch[i]`                    |
+| transpose | `pitch[i+1] - pitch[i] + 127` |
 
-A transposed melody has the same intervals, so the transposition modes
-need one search, not 12. The separator (255) is in no query, so a match
-never continues from one file into the next.
+The page has 3 search modes:
+
+| Mode | Search |
+| --- | --- |
+| exact | the exact text |
+| any octave | the exact text, once for each shift of the whole query by whole octaves (8 to 10 shifts): the intervals of the query do not change |
+| any key | the transpose text: a transposed melody has the same intervals, so one search, not 12. It also finds the melody in any octave |
+
+The separator (255) is in no query, so a match never continues from one
+file into the next. A file can have the melody at 2 octaves: "any octave"
+counts it once (see "Static index" above).
 
 [pydivsufsort](https://github.com/louisabraham/pydivsufsort) builds a
 suffix array for each text (to learn about suffix arrays:
@@ -168,7 +163,7 @@ repeat a file. On the 10 tunes of `collect/evaluate.py`, this order puts
 the right piece first for 8 tunes, against 7 for the score of the
 server before (`log2(1 + matches) + log2(copies)`).
 
-A query has 6 to 64 notes (the SQLite tokens are 6 notes long). The
+A query has 6 to 64 notes. The
 page shows 10 results.
 
 ### Approximate search
@@ -217,20 +212,19 @@ On an Apple M4 Max (16 cores, 128 GB RAM):
 | Index                              | Files  | Unique melodies        | Notes | Index on disk  | Build  |
 | ---------------------------------- | ------ | ---------------------- | ----- | -------------- | ------ |
 | Lakh `clean_midi`                  | 17k    | 14k                    | 24 M  | 0.6 GB         | 4 s    |
-| 9 public collections (`collect/`)  | 9.2 M  | 9.2 M voices, 7.2 M families | 2.17 G | 59 GB, 2 parts | 12 min |
+| 9 public collections (`collect/`)  | 9.2 M  | 9.2 M voices, 7.2 M families | 2.17 G | 34 GB, 2 parts | 12 min |
 
-- Summaries (`summarize`): 21 min, 19 GB of RAM. Families: 6 min, 11 GB.
+- The index on disk: 34 GB with the 2 texts and their summaries.
+- Summaries (`summarize`): 21 min for 4 texts, 19 GB of RAM. Families: 6
+  min, 11 GB.
 - Search in the full index: 1 to 2 ms, about 30 ms when the disk cache
   is cold.
 - The server keeps the file names and titles in RAM (1.7 GB for the full
   index) and memory-maps the rest.
 - The build needs about 52 GB of RAM for the full index.
-- SQLite FTS5 with 4-note tokens, on the same notes: 13 times slower for
-  the median query, 937 ms for the worst one (`bench/README.md`).
 - With no server, from S3, the open and the first search of a new
-  visitor: 1.2 s on the static index, 2.8 s on SQLite in the browser
-  (`bench/visitor.mjs`, queries of 6 notes or more; "Version 2 on S3" in
-  `bench/README.md`).
+  visitor: 1.2 s (`bench/visitor.mjs`, version 2 of the static index,
+  queries of 6 notes or more; see `bench/README.md`).
 
 ## API
 

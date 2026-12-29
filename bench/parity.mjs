@@ -2,10 +2,10 @@
 // search core (web/src/lib/search/core.js) runs on each backend, and the
 // results are compared field by field.
 //
-//   node bench/parity.mjs --server http://127.0.0.1:8767 --static data/static/dev [--sqlite <base> --db <prefix>]
+//   node bench/parity.mjs --server http://127.0.0.1:8767 --static data/static/dev
 //
-// --static: a folder or a URL. Queries: --queries (data/bench/all-queries.json:
-// [{notes}]), each in the 4 modes, plus the tunes of collect/evaluate.py.
+// --static: a folder or a URL. Queries: --queries (bench/queries.json:
+// [{notes}]), each in the 3 modes, plus the tunes of collect/evaluate.py.
 
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -17,9 +17,8 @@ import { folderStore } from './stores.mjs';
 
 const { values: a } = parseArgs({
   options: {
-    server: { type: 'string' }, static: { type: 'string' }, sqlite: { type: 'string' }, db: { type: 'string' },
-    reader: { type: 'string', default: '../../reduck-sqlite/reader/dist/index.js' },
-    queries: { type: 'string', default: 'data/bench/all-queries.json' }, n: { type: 'string', default: '60' },
+    server: { type: 'string' }, static: { type: 'string' },
+    queries: { type: 'string', default: 'bench/queries.json' }, n: { type: 'string', default: '60' },
     verbose: { type: 'boolean', default: false },
   },
 });
@@ -27,12 +26,6 @@ const { values: a } = parseArgs({
 const backends = [];
 if (a.server) backends.push(serverBackend(a.server));
 if (a.static) backends.push(await staticBackend(a.static, a.static.startsWith('http') ? {} : { store: folderStore(a.static) }));
-if (a.sqlite) {
-  // --sqlite: a folder written by sqlite-convert -to file://, or a bucket URL; the reader from a sibling checkout
-  const reader = await import(a.reader);
-  const { sqliteBackend } = await import('../web/src/lib/search/backends/sqlite.js');
-  backends.push(await sqliteBackend(a.sqlite, a.db, { reader, store: a.sqlite.startsWith('http') ? undefined : folderStore(a.sqlite) }));
-}
 if (backends.length < 2) throw new Error('give at least 2 backends');
 
 const TUNES = [
@@ -43,13 +36,7 @@ const TUNES = [
 ];
 const queries = TUNES.map(parseQuery);
 try {
-  // {phrase}: the 4-note tokens of fts5.py, 8 hex digits each, one note more each
-  const notesOf = (phrase) => {
-    const tokens = phrase.replace(/"/g, '').split(' ');
-    const hex = (t, i) => parseInt(t.slice(2 * i, 2 * i + 2), 16);
-    return [0, 1, 2, 3].map((i) => hex(tokens[0], i)).concat(tokens.slice(1).map((t) => hex(t, 3)));
-  };
-  for (const q of JSON.parse(readFileSync(a.queries, 'utf8')).slice(0, Number(a.n))) queries.push(notesOf(q.phrase));
+  for (const q of JSON.parse(readFileSync(a.queries, 'utf8')).slice(0, Number(a.n))) queries.push(q.notes);
 } catch (e) {
   console.error(`no queries from ${a.queries}: ${e.message}`);
 }
@@ -69,7 +56,7 @@ let failed = 0;
 const times = backends.map(() => []);
 // the page searches only queries of MIN_QUERY notes or more
 for (const notes of queries.filter((q) => q.length >= MIN_QUERY)) {
-  for (const [octave, transpose] of [[false, false], [true, false], [false, true], [true, true]]) {
+  for (const [octave, transpose] of [[false, false], [true, false], [false, true]]) {
     const out = [];
     for (const [i, b] of backends.entries()) {
       const t = performance.now();

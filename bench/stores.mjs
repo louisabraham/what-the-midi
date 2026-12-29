@@ -1,5 +1,4 @@
-// A folder as an object store (get, getRange): a static index, or the copy
-// that sqlite-convert writes with -to file://. A missing key gives undefined.
+// A folder as an object store (get, getRange): a static index. A missing key gives undefined.
 
 import { open as openFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';

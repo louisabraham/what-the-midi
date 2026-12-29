@@ -6,7 +6,7 @@ import random
 import numpy as np
 import pytest
 
-from whatthemidi.index import MODES, Database, encode_query
+from whatthemidi.index import MODES, Database, encode_query, mode_name
 from whatthemidi.summary import summarize
 from tests.test_index import brute_force
 
@@ -25,7 +25,10 @@ def cases(melodies, n=200):
         p = rng.choice(long)
         k = rng.randint(1, 6)
         i = rng.randint(0, len(p) - k)
-        yield p[i : i + k], rng.random() < 0.5, rng.random() < 0.5
+        shift = rng.choice([0, 0, 12, -12, 24, 7])  # "octave" finds the whole octaves only
+        q = [x + shift for x in p[i : i + k]]
+        if 0 <= min(q) and max(q) < 128:
+            yield q, rng.random() < 0.5, rng.random() < 0.5
 
 
 def test_find_matches_brute_force(sdb, melodies):
@@ -33,7 +36,7 @@ def test_find_matches_brute_force(sdb, melodies):
     for query, octave, transpose in cases(melodies):
         if transpose and len(query) < 2:
             continue
-        mode = {(0, 0): "exact", (1, 0): "octave", (0, 1): "transpose", (1, 1): "transpose_octave"}[octave, transpose]
+        mode = mode_name(octave, transpose)
         found = brute_force(melodies, query, octave, transpose)
         files = sorted({names.index(name) for name, _ in found})
         for k in (1, 3, 5):
@@ -63,7 +66,7 @@ def test_find_all(sdb, melodies):
     for query, octave, transpose in cases(melodies, 100):
         if transpose and len(query) < 2:
             continue
-        mode = {(0, 0): "exact", (1, 0): "octave", (0, 1): "transpose", (1, 1): "transpose_octave"}[octave, transpose]
+        mode = mode_name(octave, transpose)
         files = sorted({names.index(name) for name, _ in brute_force(melodies, query, octave, transpose)})
         for cap in (1, 4, 1000):
             r = sdb.find_files(mode, [encode_query(query, mode).tolist()], 1, all_cap=cap)[0]

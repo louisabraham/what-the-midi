@@ -1,7 +1,9 @@
 """Static index: the search of the web app on a static host (S3, R2, a CDN),
 with no server. A browser reads it with HTTP range requests; the reader is
-web/src/lib/static-index.js. Version 2: the 4 search modes, the first files
-of a range with no extra read, and the data of the score and the player.
+web/src/lib/static-index.js. Version 3: the trees of "exact" and
+"transpose" (the reader searches "octave" in the exact tree, once per octave
+shift), compressed nodes, the first files of a range with no extra read,
+and the data of the score and the player.
 
 Files (integers are little-endian; a "part" is one object of at most
 part_bytes, and nothing is split between 2 parts):
@@ -13,21 +15,25 @@ part_bytes, and nothing is split between 2 parts):
                             u32 start in the text, u32 family, u64 offset of the record
                             (the record ends where the next one starts)
     records-<part>.bin      one stream of records, one per file, in id order (see
-                            record()), cut in parts of exactly part_bytes
+                            record()), each compressed alone with raw deflate,
+                            cut in parts of exactly part_bytes
     <mode>/root.bin         the root node of the tree of the mode
     <mode>/L<k>-<part>.bin  the nodes of level k; level 0 holds the leaves
 
-File ids are in rank order (collect/build.py), so the results of a search
-are the smallest file ids of a range of the suffix array.
+Each node (the root too) is compressed alone with raw deflate (RFC 1951:
+DecompressionStream('deflate-raw') in a browser). File ids are in rank
+order (collect/build.py), so the results of a search are the smallest file
+ids of a range of the suffix array.
 
 Leaf: `leaf` consecutive ranks of the suffix array of the mode.
 
     u32 n
-    u32 pos[n]    start of the suffix in the text
-    u32 id[n]     file of the suffix
-    u8  c[n]      values that the key has in common with the key before it (0 for the first key of the leaf)
-    u8  len[n]    values stored after them
+    u8  id_k[n] for k < id_bytes   byte k of the file of each suffix (little-endian, by byte)
+    varint off[n]   start of the suffix in its file (in the text: the start of the file in docs + off)
+    u8  c[n]        values that the key has in common with the key before it (0 for the first key of the leaf)
+    u8  len[n]      values stored after them
     u8  dup[n]
+    u8  dupo[n]     only in a tree with "octave": dup of the "octave" order (below)
     u8  values[sum(len)]
 
 key[r] is the first d[r] values of the suffix at rank r, with
@@ -43,6 +49,16 @@ start with a query of m values,
 
     files = (hi - lo) - #{r in [lo, hi) : dup[r] >= m}
 
+"octave" (the exact tree, "octave": true in the manifest): a query moved by
+whole octaves is in the ranges of the exact tree of its octave shifts. A
+file with the query at 2 octaves is in 2 of these ranges. In the order of
+(pitch class of the first note, intervals after it), the suffixes of all
+the shifts are one range; dupo[r] is the number of notes that the suffix at
+rank r has in common, in that order, with the next suffix of the same file
+(octave_dup()). Then for a query of m notes,
+
+    files = sum of (hi - lo) - #{r in the ranges : dupo[r] >= m}
+
 Internal node: up to `fanout` children of the level below.
 
     u32 n
@@ -52,7 +68,8 @@ Internal node: up to `fanout` children of the level below.
     u8  c[n], len[n], values[...]  the key of the first suffix of each child, front coded
     then for each child, in varints: the number of ids, the k smallest distinct file
     ids of the child (the first, then the differences), the number h of non-zero
-    counts, and the counts #{r in the child : dup[r] >= m} for m = 1..h
+    counts, and the counts #{r in the child : dup[r] >= m} for m = 1..h; with
+    "octave", then the same for dupo
 
 A search that goes down the tree to the 2 leaves at the ends of its range
 reads, in the nodes on the way, the summaries of all the children between
@@ -61,6 +78,7 @@ The summaries are the ones of whatthemidi/summary.py, which the server uses.
 """
 
 import json
+import os
 import re
 import resource
 import struct
@@ -68,6 +86,8 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -75,11 +95,13 @@ import numpy as np
 
 from .index import MODES, SEP, tempo_map
 from .midi import is_title
-from .summary import CAP, K, block_first, block_hist, dup_array, group_first, group_hist, padded_text, rank_ids, words
+from .summary import (CAP, CHUNK, K, block_first, block_hist, dup_array, group_first, group_hist, padded_text,
+                      rank_ids, words)
 from .summary import capped_lcp  # noqa: F401  (tests)
 
 FORMAT = "what-the-midi-static"
-VERSION = 2
+VERSION = 3
+LEVEL = 9  # deflate level of the nodes
 MAX_PART = 1 << 32  # bytes of a part, at most: the offsets in a node are 32-bit
 DEFAULT_PART = 256 << 20  # a CDN caches objects of up to 512 MB (Cloudflare)
 DOC_BYTES = 16
@@ -210,18 +232,26 @@ def varints(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return out, nbytes
 
 
-def summaries(first: np.ndarray, hist: np.ndarray) -> list[bytes]:
-    """The summary of each child (a row of first and of hist), in varints."""
+def deflate(data: bytes) -> bytes:
+    """Raw deflate (no zlib header): DecompressionStream('deflate-raw')."""
+    c = zlib.compressobj(LEVEL, zlib.DEFLATED, -15)
+    return c.compress(data) + c.flush()
+
+
+def summaries(first: np.ndarray, *hists: np.ndarray) -> list[bytes]:
+    """The summary of each child (a row of first and of each hist), in varints."""
     n, k = first.shape
     count = (first >= 0).sum(axis=1)
     ids = np.where(first >= 0, first, 0).astype(np.int64)
     deltas = ids.copy()
     deltas[:, 1:] -= ids[:, :-1]
-    h = (hist > 0).sum(axis=1)  # hist is not increasing in m
-    rows = np.concatenate([count[:, None], deltas, h[:, None], hist.astype(np.int64)], axis=1)
-    cols = np.arange(rows.shape[1])
-    valid = (cols[None, :] == 0) | ((cols[None, :] >= 1) & (cols[None, :] <= count[:, None])) \
-        | (cols[None, :] == k + 1) | ((cols[None, :] >= k + 2) & (cols[None, :] < k + 2 + h[:, None]))
+    blocks = [np.concatenate([count[:, None], deltas], axis=1)]
+    valid = [np.arange(k + 1)[None, :] <= count[:, None]]
+    for hist in hists:
+        h = (hist > 0).sum(axis=1)  # hist is not increasing in m
+        blocks.append(np.concatenate([h[:, None], hist.astype(np.int64)], axis=1))
+        valid.append(np.arange(hist.shape[1] + 1)[None, :] <= h[:, None])
+    rows, valid = np.concatenate(blocks, axis=1), np.concatenate(valid, axis=1)
     data, nbytes = varints(rows[valid])
     per_row = np.zeros(n, dtype=np.int64)
     np.add.at(per_row, np.nonzero(valid)[0], nbytes)
@@ -249,12 +279,12 @@ def internal_node(first: int, children: list[tuple], text: np.ndarray, sa, d, su
     keys = [text[p : p + int(d[r])].tobytes() for p, r in zip(pos.tolist(), ranks)]
     c, lens, values = front_coded(keys)
     loc = np.array([ch[:3] for ch in children], dtype=np.uint32).T
-    return b"".join([
+    return deflate(b"".join([
         np.array([len(children), first], dtype="<u4").tobytes(),
         pos.astype("<u4").tobytes(),
         loc.astype("<u4").tobytes(),
         c.tobytes(), lens.tobytes(), values, *sums,
-    ])
+    ]))
 
 
 def part_dirs(src) -> list[Path]:
@@ -409,7 +439,7 @@ def write_files(src, out: Path, part_bytes: int, log=print, sink=None) -> dict:
     sources, docs = [], []
     writer = StreamWriter(out, "records", part_bytes, sink)
     for _, start, family, data in iter_records(src, sources, log):
-        docs.append((start, family, writer.write(data)))
+        docs.append((start, family, writer.write(deflate(data))))
     record_parts = writer.close()
     n = int(load_source(src, "exact", sa=False)[2][-1])
     table = np.zeros(len(docs) + 1, dtype=[("start", "<u4"), ("family", "<u4"), ("record", "<u8")])
@@ -424,9 +454,35 @@ def write_files(src, out: Path, part_bytes: int, log=print, sink=None) -> dict:
     }
 
 
+def octave_dup(src) -> np.ndarray:
+    """dupo of each position of the text (see the module docstring): the
+    suffixes of the transpose text in the order of the transpose suffix
+    array, one pitch class of their first note at a time; in that order,
+    dup_array() with plus=1 (the first note: the same pitch class)."""
+    buf, sa, doc_starts = load_source(src, "transpose")
+    n = len(sa)
+    exact = load_source(src, "exact", sa=False)[0]
+    w = words(buf, n)
+    pcs = np.empty(n, dtype=np.uint8)  # pitch class of the first note of each suffix, in the order of sa; SEP: 12
+    for s in range(0, n, CHUNK):
+        p = exact[np.asarray(sa[s : s + CHUNK], dtype=np.int64)]
+        pcs[s : s + CHUNK] = np.where(p == SEP, 12, p % 12)
+    del exact
+    out = np.zeros(n, dtype=np.uint8)
+    for pc in range(12):
+        sel = np.asarray(sa[pcs == pc], dtype=np.int64)
+        out[sel] = dup_array(w, n, sel, doc_starts, plus=1)
+        del sel
+    return out
+
+
 def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_bytes, k, log, step,
-               sink=None) -> dict:
-    """The tree of one mode in out/<mode>/."""
+               sink=None, octave=False) -> dict:
+    """The tree of one mode in out/<mode>/; with octave, the dupo column (exact)."""
+    dupo_pos = None
+    if octave:
+        dupo_pos = octave_dup(src)
+        step(f"{mode}: octave dup")
     buf, sa, doc_starts = load_source(src, mode)
     n = len(sa)
     if n >= 2**32:
@@ -448,9 +504,16 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
     dup = dup_array(w, n, sa, doc_starts)
     del w
     ids = rank_ids(sa, doc_starts)
+    dupo = None
+    if dupo_pos is not None:
+        dupo = np.empty(n, dtype=np.uint8)
+        for s in range(0, n, CHUNK):
+            dupo[s : s + CHUNK] = dupo_pos[np.asarray(sa[s : s + CHUNK], dtype=np.int64)]
+        del dupo_pos
     step(f"{mode}: dup and ids")
 
-    # leaves
+    # leaves, compressed by a pool of threads (zlib releases the GIL) while the next group is cut
+    id_bytes = 3 if len(doc_starts) - 1 <= 1 << 24 else 4
     c = lcp[:n]
     del lcp
     c[::leaf] = 0
@@ -459,6 +522,16 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
     writer = PartWriter(out, f"{mode}/L0", part_bytes, sink)
     nodes = []  # (part, offset, size, first rank) of each node of the current level
     group = leaf * max(1, (1 << 22) // leaf)
+    pool = ThreadPoolExecutor(os.cpu_count() or 4)
+    pending = deque()  # (first ranks, futures) of the groups being compressed
+
+    def flush(keep):
+        while len(pending) > keep:
+            firsts, futures = pending.popleft()
+            for s, f in zip(firsts, futures):
+                nodes.append((*writer.write(f.result()), s))
+
+    raw_bytes = 0
     for g in range(0, n, group):
         e = min(n, g + group)
         ln = lens[g:e].astype(np.int64)
@@ -466,24 +539,36 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
         idx = np.repeat(sa[g:e].astype(np.int64) + c[g:e] - begin, ln) + np.arange(int(ln.sum()))
         values = text[idx]
         ends = np.r_[begin, ln.sum()]
-        id4 = ids[g:e].astype("<u4")
+        id_g = ids[g:e].astype("<u4").view(np.uint8).reshape(-1, 4)
+        off, nbytes = varints(sa[g:e].astype(np.int64) - doc_starts[ids[g:e]])
+        off_end = np.r_[0, np.cumsum(nbytes)]
+        firsts, blobs = [], []
         for s in range(g, e, leaf):
             t = min(e, s + leaf)
-            data = b"".join([
+            i, j = s - g, t - g
+            blobs.append(b"".join([
                 np.array([t - s], dtype="<u4").tobytes(),
-                sa[s:t].astype("<u4").tobytes(),
-                id4[s - g : t - g].tobytes(),
+                *(np.ascontiguousarray(id_g[i:j, x]).tobytes() for x in range(id_bytes)),
+                off[off_end[i] : off_end[j]].tobytes(),
                 c[s:t].tobytes(), lens[s:t].astype(np.uint8).tobytes(), dup[s:t].tobytes(),
-                values[ends[s - g] : ends[t - g]].tobytes(),
-            ])
-            nodes.append((*writer.write(data), s))
+                dupo[s:t].tobytes() if dupo is not None else b"",
+                values[ends[i] : ends[j]].tobytes(),
+            ]))
+            firsts.append(s)
+        raw_bytes += sum(map(len, blobs))
+        pending.append((firsts, [pool.submit(deflate, x) for x in blobs]))
+        flush(2)
+    flush(0)
+    pool.shutdown()
     levels = [{"nodes": len(nodes), "parts": writer.close()}]
-    first, hist = block_first(ids, leaf, k), block_hist(dup, leaf)
-    del ids, dup
+    first, hists = block_first(ids, leaf, k), [block_hist(dup, leaf)]
+    if dupo is not None:
+        hists.append(block_hist(dupo, leaf))
+    del ids, dup, dupo
     step(f"{mode}: leaves")
 
     while True:
-        sums = summaries(first, hist)
+        sums = summaries(first, *hists)
         if len(nodes) <= root_max:
             break
         writer = PartWriter(out, f"{mode}/L{len(levels)}", part_bytes, sink)
@@ -493,13 +578,13 @@ def build_mode(src, out: Path, mode: str, leaf, fanout, root_max, key_min, part_
             upper.append((*writer.write(data), nodes[s][3]))
         levels.append({"nodes": len(upper), "parts": writer.close()})
         nodes = upper
-        first, hist = group_first(first, fanout, k), group_hist(hist, fanout)
+        first, hists = group_first(first, fanout, k), [group_hist(h, fanout) for h in hists]
     (out / mode).mkdir(parents=True, exist_ok=True)
     (out / mode / "root.bin").write_bytes(internal_node(0, nodes, text, sa, d, sums))
     finished(sink, out / mode / "root.bin")
     step(f"{mode}: internal nodes")
-    return {"notes": n, "levels": levels, "root": f"{mode}/root.bin",
-            "key_values_per_rank": round(float(lens.mean()), 2)}
+    return {"notes": n, "levels": levels, "root": f"{mode}/root.bin", "octave": octave, "id_bytes": id_bytes,
+            "key_values_per_rank": round(float(lens.mean()), 2), "leaf_bytes_raw": raw_bytes}
 
 
 def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0,
@@ -540,7 +625,8 @@ def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0
         files = write_files(src, out, part_bytes, log, sink)
         manifest = {
             "format": FORMAT, "version": VERSION, "cap": CAP, "k": k, "leaf": leaf, "fanout": fanout,
-            "key_min": key_min, "notes": n, "files": files["files"], "sources": files["sources"],
+            "key_min": key_min, "compression": "deflate-raw", "notes": n, "files": files["files"],
+            "sources": files["sources"],
             "text": {"part_bytes": part_bytes, "parts": write_array(out, "text", buf[:n], part_bytes, sink=sink)},
             "docs": files["docs"], "records": files["records"], "modes": {},
         }
@@ -548,7 +634,7 @@ def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0
         step("text, docs and records")
     for mode in modes:
         manifest["modes"][mode] = build_mode(src, out, mode, leaf, fanout, root_max, key_min,
-                                             part_bytes, k, log, step, sink)
+                                             part_bytes, k, log, step, sink, octave=mode == "exact")
         path.write_text(json.dumps(manifest, indent=1))
         if sink:
             sink.wait()

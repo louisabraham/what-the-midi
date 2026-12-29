@@ -18,7 +18,7 @@ def main(argv=None):
     p = sub.add_parser("search", help="search a melody in an index")
     p.add_argument("db_dir")
     p.add_argument("query", help="note names (C4 D#4 Bb) or MIDI numbers (60 63 70)")
-    p.add_argument("--octave", action="store_true", help="ignore the octave")
+    p.add_argument("--octave", action="store_true", help="the whole query in any octave (its intervals stay the same)")
     p.add_argument("--transpose", action="store_true", help="search in all keys")
     p.add_argument("-n", "--limit", type=int, default=10)
     p.add_argument("--json", action="store_true", help="print the raw result")
@@ -46,13 +46,6 @@ def main(argv=None):
     p.add_argument("--upload", default=None, metavar="URL",
                    help="s3://bucket/prefix: send each file when it is complete, then delete it (aws CLI)")
     p.add_argument("--jobs", type=int, default=4, help="parallel uploads")
-
-    p = sub.add_parser("sqlite", help="write the SQLite databases of the web app (one per mode, one of files)")
-    p.add_argument("db_dir")
-    p.add_argument("out_dir")
-    p.add_argument("--name", required=True, help="prefix of the database files and ids, e.g. what-the-midi-dev")
-    p.add_argument("--modes", nargs="*", default=None, help="default: all")
-    p.add_argument("--no-files", action="store_true", help="do not write <name>-files.sqlite")
 
     p = sub.add_parser("serve-static", help="serve a static index on HTTP, with range requests and CORS")
     p.add_argument("out_dir")
@@ -114,12 +107,6 @@ def main(argv=None):
                       root_max=args.root_max, key_min=args.key_min, part_bytes=args.part_mib << 20,
                       upload=args.upload, jobs=args.jobs)
         print(json.dumps(stats, indent=1))
-
-    elif args.command == "sqlite":
-        from .index import MODES
-        from .sqlite_export import build
-
-        print(json.dumps(build(args.db_dir, args.out_dir, args.name, args.modes or MODES, not args.no_files), indent=1))
 
     elif args.command == "serve-static":
         from .static import serve

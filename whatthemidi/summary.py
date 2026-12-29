@@ -35,7 +35,7 @@ CAP = 64  # longest pattern, and largest dup value
 BLOCK = 4096  # ranks per block: the leaf of the static index
 FANOUT = 256  # blocks per group: the children of an internal node of the static index
 K = 50  # smallest distinct file ids kept per block and per group
-FILES_CAP = 10_000  # a search counts the files up to this number (SQLite cannot count more fast)
+FILES_CAP = 10_000  # a search counts the files up to this number
 CHUNK = 1 << 24  # ranks processed at a time
 GROUP = 1 << 27  # notes of the files whose dup pairs are sorted at a time
 NONE = -1
@@ -81,16 +81,22 @@ def capped_lcp(w: np.ndarray, n: int, a: np.ndarray, b: np.ndarray, cap: int = C
     return out
 
 
-def dup_array(w: np.ndarray, n: int, sa: np.ndarray, doc_starts: np.ndarray) -> np.ndarray:
+def dup_array(w: np.ndarray, n: int, sa: np.ndarray, doc_starts: np.ndarray, plus: int = 0) -> np.ndarray:
     """dup[r] for each rank (see the module docstring). For the files of one
     group of about GROUP notes at a time: sort (file, rank) packed in one
-    integer, 10 times faster than a stable argsort of the files."""
-    dup = np.zeros(n, dtype=np.uint8)
+    integer, 10 times faster than a stable argsort of the files.
+
+    sa can be any array of positions in an order (len(sa) <= n). plus: added
+    to the LCP of each pair (at most CAP), for an order whose first value is
+    not in the text of w (static.octave_dup)."""
+    dup = np.zeros(len(sa), dtype=np.uint8)
+    if not len(sa):
+        return dup
     cuts = np.unique(doc_starts[np.searchsorted(doc_starts, np.minimum(np.arange(0, n + GROUP, GROUP), n))])
     for p0, p1 in zip(cuts[:-1].tolist(), cuts[1:].tolist()):
         ranks = np.concatenate([
             s + np.flatnonzero((sa[s : s + CHUNK] >= p0) & (sa[s : s + CHUNK] < p1))
-            for s in range(0, n, CHUNK)
+            for s in range(0, len(sa), CHUNK)
         ])
         key = np.searchsorted(doc_starts, sa[ranks], side="right")
         key -= 1
@@ -104,8 +110,11 @@ def dup_array(w: np.ndarray, n: int, sa: np.ndarray, doc_starts: np.ndarray) -> 
         del key
         first, after = order[:-1][same], order[1:][same]
         del order, same
-        dup[first] = capped_lcp(w, n, sa[first], sa[after])
-        del first, after
+        lcp = capped_lcp(w, n, sa[first], sa[after])
+        if plus:
+            lcp = np.minimum(CAP, lcp.astype(np.int64) + plus).astype(np.uint8)
+        dup[first] = lcp
+        del first, after, lcp
     return dup
 
 

@@ -1,17 +1,21 @@
 """Suffix array index of the melodies of a MIDI collection.
 
 All the melodies are concatenated in one array of notes, with a separator
-after each file. Four texts are built over this array, one per search
-mode, so that a position in any text is also a position in the note
-array:
+after each file. Two texts are built over this array, so that a position
+in a text is also a position in the note array:
 
     exact             pitch
-    octave            pitch % 12
     transpose         interval to the next note + 127
-    transpose_octave  interval to the next note % 12
 
 The separator byte (255) is not in any query, so a match never crosses
 two files. The suffix arrays are built with pydivsufsort.
+
+The 3 search modes (SEARCH_MODES):
+
+    exact             the pitches of the query
+    octave            the query moved by whole octaves: one search of the
+                      exact text per octave shift (octave_shifts())
+    transpose         the query in any key (and so in any octave)
 
 On disk, each array is a .npy file. load() memory-maps them, so the
 operating system reads only the pages that a search touches.
@@ -30,9 +34,10 @@ from tqdm import tqdm
 
 from . import approx
 from .midi import is_title, parse_voices, ticks_to_seconds
-from .summary import Finder
+from .summary import FILES_CAP, Finder
 
-MODES = ("exact", "octave", "transpose", "transpose_octave")
+MODES = ("exact", "transpose")  # the texts and suffix arrays of an index
+SEARCH_MODES = ("exact", "octave", "transpose")
 SEP = 255
 FORMAT_VERSION = 2
 MIDI_SUFFIXES = {".mid", ".midi", ".kar", ".rmi"}
@@ -45,9 +50,16 @@ MAX_POSITIONS = 10  # max number of occurrences listed per file
 
 
 def mode_name(octave: bool, transpose: bool) -> str:
+    """The search mode. "Any key" already ignores the octave of the melody."""
     if transpose:
-        return "transpose_octave" if octave else "transpose"
+        return "transpose"
     return "octave" if octave else "exact"
+
+
+def octave_shifts(values) -> list[int]:
+    """The shifts by whole octaves (0 too) that keep the pitches in 0..127."""
+    lo, hi = int(min(values)), int(max(values))
+    return list(range(-12 * (lo // 12), 128 - hi, 12))
 
 
 def encode(notes: np.ndarray, mode: str) -> np.ndarray:
@@ -60,15 +72,12 @@ def encode(notes: np.ndarray, mode: str) -> np.ndarray:
     notes = np.asarray(notes, dtype=np.int16)
     is_note = notes >= 0
     out = np.full(len(notes), SEP, dtype=np.uint8)
-    if mode == "exact":
+    if mode in ("exact", "octave"):  # "octave": the exact pitches, searched at each octave shift
         out[is_note] = notes[is_note]
-    elif mode == "octave":
-        out[is_note] = notes[is_note] % 12
-    elif mode in ("transpose", "transpose_octave"):
+    elif mode == "transpose":
         interval = notes[1:] - notes[:-1]
         valid = is_note[:-1] & is_note[1:]
-        interval = interval[valid]
-        out[:-1][valid] = interval % 12 if mode == "transpose_octave" else interval + 127
+        out[:-1][valid] = interval[valid] + 127
     else:
         raise ValueError(f"unknown mode {mode!r}")
     return out
@@ -78,7 +87,7 @@ def encode_query(notes, mode: str) -> np.ndarray:
     """Pattern to search for a list of MIDI numbers."""
     k = len(notes)
     encoded = encode(np.append(np.asarray(notes, dtype=np.int16), -1), mode)
-    return encoded[: k - 1] if mode.startswith("transpose") else encoded[:k]
+    return encoded[: k - 1] if mode == "transpose" else encoded[:k]
 
 
 def find_midi_files(root):
@@ -284,19 +293,43 @@ class Database:
         """For each pattern (values of the mode): {matches, files, ids}: the
         number of files that contain it and the k smallest file ids. With
         all_cap: ids holds all the files, or None when more than all_cap."""
-        if mode not in MODES:
+        if mode not in SEARCH_MODES:
             raise ValueError(f"unknown mode {mode!r}")
         out = []
         for values in patterns:
             if not 1 <= len(values) <= MAX_QUERY_NOTES or not all(0 <= v < SEP for v in values):
                 raise ValueError(f"1 to {MAX_QUERY_NOTES} values from 0 to {SEP - 1}")
-            if all_cap:
+            if mode == "octave":
+                out.append(self._find_octave(list(values), k, all_cap))
+            elif all_cap:
                 files, ids = self.finder(mode).find_all(bytes(values), all_cap)
                 out.append({"files": files, "ids": ids})
             else:
                 matches, files, ids = self.finder(mode).find(bytes(values), k)
                 out.append({"matches": matches, "files": files, "ids": ids})
         return out
+
+    def _find_octave(self, values, k, all_cap):
+        """find_files of "octave": the union of the exact searches at each
+        octave shift. A file can match at 2 octaves: the number of files is
+        the size of the union of the ids when every shift has at most cap
+        files (FILES_CAP, or all_cap); else it is only more than cap."""
+        finder = self.finder("exact")
+        pats = [bytes(v + s for v in values) for s in octave_shifts(values)]
+        cap = all_cap or FILES_CAP
+        found = [finder.find(p, 1) for p in pats]
+        matches, over = sum(f[0] for f in found), sum(f[1] for f in found)
+        if max(f[1] for f in found) > cap:
+            ids = None
+        else:
+            ids = sorted(set().union(*(finder.find_all(p, cap)[1] for p, f in zip(pats, found) if f[1])))
+        if all_cap:
+            return {"files": len(ids) if ids is not None else over,
+                    "ids": ids if ids is not None and len(ids) <= all_cap else None}
+        if ids is None:  # more than FILES_CAP files: the k first ones of each shift
+            ids = sorted(set().union(*(finder.find(p, k)[2] for p, f in zip(pats, found) if f[1])))
+            return {"matches": matches, "files": over, "ids": ids[:k]}
+        return {"matches": matches, "files": len(ids), "ids": ids[:k]}
 
     def family(self, doc: int) -> int:
         """The family of a file (local number): the file id of its first member."""
@@ -352,11 +385,17 @@ class Database:
         pattern = encode_query(notes, mode)
         if len(pattern) == 0:
             raise ValueError("a search with transposition needs at least 2 notes")
-        count, left = sa_search(self.texts[mode], self.sas[mode], pattern.tobytes())
-        if count == 0:
+        text = "exact" if mode == "octave" else mode
+        shifts = octave_shifts(pattern) if mode == "octave" else [0]
+        total, scanned = 0, []
+        for s in shifts:
+            count, left = sa_search(self.texts[text], self.sas[text], (pattern.astype(np.int16) + s).astype(np.uint8).tobytes())
+            if count:
+                total += count
+                scanned.append(np.asarray(self.sas[text][left : left + min(count, SCAN_CAP)], dtype=np.int64))
+        if not total:
             return 0, np.zeros(0, dtype=np.int64)
-        scanned = self.sas[mode][left : left + min(count, SCAN_CAP)]
-        return count, np.asarray(scanned, dtype=np.int64)
+        return total, np.concatenate(scanned)[:SCAN_CAP]
 
     def groups(self, notes, octave=False, transpose=False, limit=10):
         """Matches grouped by file, for the `limit` best files.

@@ -9,7 +9,7 @@ note). An exact search then finds nothing. This search:
 1. cuts the query in seeds: short exact pieces (3 to 8 notes), each as
    short as possible but with at most SEED_CAP occurrences;
 2. finds the seeds with the suffix array, and groups the hits by file (and
-   by transposition in the "any key" modes);
+   by transposition in "any key" and "octave": the seeds are then intervals);
 3. aligns the query with the region around the hits (dynamic
    programming): at most MAX_INSERT extra notes between 2 query notes, at
    most MAX_SKIP query notes missing.
@@ -58,12 +58,8 @@ class Alignment:
                 + INSERT_PENALTY_ABOVE * self.inserted_above + SKIP_PENALTY * self.skipped)
 
 
-def _match_matrix(window, query, octave, transpose, shift):
-    t = window.astype(np.int16)[None, :]
-    q = np.asarray(query, dtype=np.int16)[:, None] + shift
-    if octave:
-        return (t - q) % 12 == 0
-    return t == q
+def _match_matrix(window, query, shift):
+    return window.astype(np.int16)[None, :] == np.asarray(query, dtype=np.int16)[:, None] + shift
 
 
 def _insert_costs(window):
@@ -81,12 +77,13 @@ def _insert_costs(window):
     return costs
 
 
-def align(window, query, octave=False, transpose=False, shift=0):
-    """Best alignment of the query in window (pitches): (score, inserted,
-    skipped, matched positions in window, extra notes above), or None."""
+def align(window, query, shift=0):
+    """Best alignment of the query moved by shift semitones in window
+    (pitches): (score, inserted, skipped, matched positions in window, extra
+    notes above), or None."""
     window = np.asarray(window, dtype=np.int16)
     m, w = len(query), len(window)
-    match = _match_matrix(window, query, octave, transpose, shift)
+    match = _match_matrix(window, query, shift)
     costs = _insert_costs(window)
     dp = np.full((m, w), NEG)
     back = np.zeros((m, w, 2), dtype=np.int8)  # (query step, window step) to the previous match
@@ -152,7 +149,9 @@ def search(db, notes, octave=False, transpose=False):
     m = len(notes)
     if m < MIN_NOTES:
         return {}
-    mode = mode_name(octave, transpose)
+    # "octave": the seeds are intervals, and a hit counts at a shift of whole octaves only
+    moved = mode_name(octave, transpose) != "exact"
+    mode = "transpose" if moved else "exact"
     pattern = encode_query(notes, mode)
     text, sa, exact = db.texts[mode], db.sas[mode], db.texts["exact"]
     found = seeds(text, sa, pattern)
@@ -164,9 +163,12 @@ def search(db, notes, octave=False, transpose=False):
     qi = np.concatenate([np.full(s.count, s.query_pos) for s in found])
     ln = np.concatenate([np.full(s.count, s.length) for s in found])
     doc = np.searchsorted(db.doc_starts, x, side="right") - 1
-    shift = (exact[x].astype(np.int64) - np.asarray(notes)[qi]) if transpose else np.zeros(len(x), np.int64)
-    if transpose and octave:
-        shift %= 12
+    shift = (exact[x].astype(np.int64) - np.asarray(notes)[qi]) if moved else np.zeros(len(x), np.int64)
+    if moved and not transpose:
+        keep = shift % 12 == 0
+        x, qi, ln, doc, shift = x[keep], qi[keep], ln[keep], doc[keep], shift[keep]
+        if not len(x):
+            return {}
 
     # regions: hits of one file (and one transposition) close to each other
     order = np.lexsort((x, shift, doc))
@@ -181,7 +183,7 @@ def search(db, notes, octave=False, transpose=False):
     def coverage(a, b):
         covered = np.zeros(m + 1, dtype=bool)
         for q0, n in zip(qi[a:b], ln[a:b]):
-            covered[q0 : q0 + n + (1 if transpose else 0)] = True
+            covered[q0 : q0 + n + (1 if moved else 0)] = True
         return covered.sum()
 
     candidates = sorted(((coverage(a, b), a, b) for a, b in zip(starts, ends)), reverse=True)
@@ -193,7 +195,7 @@ def search(db, notes, octave=False, transpose=False):
         doc_start, doc_end = int(db.doc_starts[d]), int(db.doc_starts[d + 1]) - 1
         lo = max(doc_start, int(x[a] - qi[a] * (MAX_INSERT + 1)) - 1)
         hi = min(doc_end, int(x[b - 1] + (m - qi[b - 1]) * (MAX_INSERT + 1)) + 1)
-        aligned = align(np.asarray(exact[lo:hi]), notes, octave, transpose, int(shift[a]))
+        aligned = align(np.asarray(exact[lo:hi]), notes, int(shift[a]))
         if aligned is None:
             continue
         score, inserted, skipped, matched, above = aligned

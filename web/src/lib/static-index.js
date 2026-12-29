@@ -1,9 +1,11 @@
-// Reads a static index (whatthemidi/static.py, version 2) with HTTP GETs
+// Reads a static index (whatthemidi/static.py, version 3) with HTTP GETs
 // only: S3, R2, a CDN, or any static host that answers range requests. No
-// server, no dependency: it runs in a browser and in Node.
+// server, no dependency: it runs in a browser and in Node (18 or later:
+// DecompressionStream).
 //
 //   const ix = await StaticIndex.open(httpStore('https://<bucket host>/<prefix>'));
 //   await ix.find('exact', [76, 75, 76, 75, 76, 71, 74, 72, 69], 50)   {matches, files, ids}
+//   await ix.find('octave', [76, 75, 76, 75, 76, 71, 74, 72, 69], 50)  the same at every octave
 //   await ix.findAll('transpose', values, 5000)                        {files, ids or null}
 //   await ix.docs(ids)        {start, family, record, end} of each file
 //   await ix.records(ids)     name, metadata, pitches, ticks, tempo of each file
@@ -14,6 +16,9 @@
 // of the children between them (file ids and dup counts), so the search has
 // the number of files and the first files with no other read. It reads the
 // text only to check the one key that can be shorter than the query.
+// "octave" searches the exact tree once per octave shift, at the same time.
+
+import { octaveShifts } from './search/modes.js';
 
 const LESS = -1;
 const EQUAL = 0;
@@ -21,7 +26,13 @@ const GREATER = 1;
 const UNKNOWN = 2;
 const SEP = 255;
 const FORMAT = 'what-the-midi-static';
-const VERSION = 2;
+const VERSION = 3;
+
+/** A node of the index: raw deflate (static.py deflate()). */
+async function inflate(b) {
+  const stream = new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
 
 /** Runs fn again after a network error (for example a connection reset): 3 tries at most. */
 export async function retryNetwork(fn) {
@@ -33,22 +44,6 @@ export async function retryNetwork(fn) {
       await new Promise((r) => setTimeout(r, 250 * (i + 1)));
     }
   }
-}
-
-/**
- * fetch for range GETs: a response shorter than its Range is fetched again
- * with no cache (a browser cache can join cached and new pieces of an
- * object wrongly). For stores that take a fetch, as the reduck-sqlite reader.
- */
-export function rangeSafeFetch(url, init = {}) {
-  return retryNetwork(async () => {
-    const res = await fetch(url, init);
-    const range = /bytes=(\d+)-(\d+)/.exec(new Headers(init.headers).get('Range') ?? '');
-    if (!range || res.status !== 206) return res;
-    const b = new Uint8Array(await res.arrayBuffer());
-    if (b.length >= Number(range[2]) - Number(range[1]) + 1) return new Response(b, { status: 206, headers: res.headers });
-    return fetch(url, { ...init, cache: 'no-store' });
-  });
 }
 
 /** GETs <base>/<key>: a public bucket, a CDN, a static server. */
@@ -107,7 +102,8 @@ function varint(b, at) {
   }
 }
 
-function internalNode(b) {
+/** octave: the summaries have a second histogram (dupo). */
+function internalNode(b, octave) {
   const [n, first] = u32(b, 0, 2);
   let o = 8;
   const arr = () => { const a = u32(b, o, n); o += 4 * n; return a; };
@@ -115,31 +111,42 @@ function internalNode(b) {
   const c = b.subarray(o, o + n);
   const len = b.subarray(o + n, o + 2 * n);
   const [ks, end] = keys(b, o + 2 * n, n, c, len);
-  // summaries: ids (the k smallest distinct file ids) and hist (#{dup >= m}, m = 1..)
+  // summaries: ids (the k smallest distinct file ids), hist (#{dup >= m}, m = 1..) and histo (dupo)
   const at = { o: end };
   const sums = new Array(n);
+  const counts = () => {
+    const h = varint(b, at);
+    const out = new Array(h);
+    for (let j = 0; j < h; j++) out[j] = varint(b, at);
+    return out;
+  };
   for (let i = 0; i < n; i++) {
     const count = varint(b, at);
     const ids = new Array(count);
     for (let j = 0, id = 0; j < count; j++) ids[j] = id += varint(b, at);
-    const h = varint(b, at);
-    const hist = new Array(h);
-    for (let j = 0; j < h; j++) hist[j] = varint(b, at);
-    sums[i] = { ids, hist };
+    const hist = counts();
+    sums[i] = { ids, hist, histo: octave ? counts() : null };
   }
   return { n, first, pos, part, off, size, keys: ks, sums };
 }
 
-function leafNode(b, first) {
+/** A leaf: no positions, but the file (ids) and the start in the file (off) of each suffix. */
+function leafNode(b, first, idBytes, octave) {
   const n = u32(b, 0, 1)[0];
-  const pos = u32(b, 4, n);
-  let o = 4 + 4 * n;
-  const ids = u32(b, o, n);
-  o += 4 * n;
+  let o = 4;
+  const ids = new Uint32Array(n);
+  for (let k = 0; k < idBytes; k++, o += n) for (let i = 0; i < n; i++) ids[i] += b[o + i] * 2 ** (8 * k);
+  const off = new Uint32Array(n);
+  const at = { o };
+  for (let i = 0; i < n; i++) off[i] = varint(b, at);
+  o = at.o;
   const c = b.subarray(o, o + n);
   const len = b.subarray(o + n, o + 2 * n);
   const dup = b.subarray(o + 2 * n, o + 3 * n);
-  return { n, first, pos, ids, dup, keys: keys(b, o + 3 * n, n, c, len)[0] };
+  o += 3 * n;
+  const dupo = octave ? b.subarray(o, o + n) : null;
+  if (octave) o += n;
+  return { n, first, ids, off, dup, dupo, keys: keys(b, o, n, c, len)[0] };
 }
 
 /** Compares the suffix that starts with key to the query, on the first q.length values. */
@@ -157,11 +164,9 @@ function modeValues(t, mode, n) {
   for (let i = 0; i < n; i++) {
     const p = t[i];
     if (mode === 'exact') out[i] = p;
-    else if (mode === 'octave') out[i] = p === SEP ? SEP : p % 12;
     else {
       const next = t[i + 1];
-      if (p === SEP || next === undefined || next === SEP) out[i] = SEP;
-      else out[i] = mode === 'transpose' ? next - p + 127 : (((next - p) % 12) + 12) % 12;
+      out[i] = p === SEP || next === undefined || next === SEP ? SEP : next - p + 127;
     }
   }
   return out;
@@ -228,7 +233,7 @@ export class StaticIndex {
     if (!this.m.modes[mode]) throw new Error(`this index has no ${mode} mode`);
     let p = this.roots.get(mode);
     if (!p) {
-      p = this.get(this.m.modes[mode].root).then(internalNode);
+      p = this.get(this.m.modes[mode].root).then(inflate).then((b) => internalNode(b, this.m.modes[mode].octave));
       p.catch(() => this.roots.delete(mode));
       this.roots.set(mode, p);
     }
@@ -259,28 +264,35 @@ export class StaticIndex {
     const id = `${mode}/${level}/${index}`;
     let p = this.nodes.get(id);
     if (!p) {
-      const part = this.m.modes[mode].levels[level].parts[node.part[i]];
-      p = this.range(part, node.off[i], node.size[i]).then((b) =>
-        level === 0 ? leafNode(b, index * this.m.leaf) : internalNode(b));
+      const { levels, octave, id_bytes: idBytes } = this.m.modes[mode];
+      p = this.range(levels[level].parts[node.part[i]], node.off[i], node.size[i]).then(inflate).then((b) =>
+        level === 0 ? leafNode(b, index * this.m.leaf, idBytes, octave) : internalNode(b, octave));
       p.catch(() => this.nodes.delete(id));
       this.nodes.set(id, p);
     }
     return p;
   }
 
-  /** cmp of the suffix at pos, with the text when its key is shorter than the query. */
-  compare(mode, pos, key, q, checked) {
-    const r = cmp(key, q);
+  /**
+   * cmp of the suffix of entry i of node, with the text when its key is
+   * shorter than the query. A leaf has the start of the suffix in its file:
+   * the docs entry of the file gives the start of the file in the text.
+   */
+  compare(mode, node, i, q, checked) {
+    const r = cmp(node.keys[i], q);
     if (r !== UNKNOWN) return r;
-    let p = checked.get(pos);
+    const id = node.pos ? `p${node.pos[i]}` : `f${node.ids[i]}+${node.off[i]}`;
+    let p = checked.get(id);
     if (p === undefined) {
       this.stats.checks++;
-      const n = Math.min(q.length + 1, this.m.notes - pos);
-      p = this.round([this.bytes('text', pos, n)]).then(([t]) => {
+      p = (async () => {
+        const pos = node.pos ? node.pos[i] : (await this.docs([node.ids[i]]))[0].start + node.off[i];
+        const n = Math.min(q.length + 1, this.m.notes - pos);
+        const [t] = await this.round([this.bytes('text', pos, n)]);
         const v = cmp(modeValues(t, mode, Math.min(q.length, n)), q);
         return v === UNKNOWN ? LESS : v; // a suffix shorter than the query comes first
-      });
-      checked.set(pos, p);
+      })();
+      checked.set(id, p);
     }
     return p;
   }
@@ -291,7 +303,7 @@ export class StaticIndex {
     let hi = node.n;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      let r = this.compare(mode, node.pos[mid], node.keys[mid], q, checked);
+      let r = this.compare(mode, node, mid, q, checked);
       if (typeof r !== 'number') r = await r;
       if (test(r)) hi = mid;
       else lo = mid + 1;
@@ -339,6 +351,7 @@ export class StaticIndex {
 
   /** {matches, files, ids}: the number of files with the values q, and the k smallest file ids. */
   async find(mode, q, k) {
+    if (mode === 'octave') return this.findOctave(Uint8Array.from(q), k);
     q = Uint8Array.from(q);
     const { start, end, inner, edges } = await this.locate(mode, q);
     const m = q.length;
@@ -355,11 +368,42 @@ export class StaticIndex {
     return { matches: end - start, files: end - start - dups, ids: SMALLEST(lists, k) };
   }
 
+  /**
+   * find() of "octave": the exact tree at each octave shift of q, at the same
+   * time. dupo counts the files of the ranges of 2 shifts once.
+   */
+  async findOctave(q, k) {
+    if (!this.m.modes.exact?.octave) throw new Error('this index has no octave mode');
+    const m = q.length;
+    const found = await Promise.all(octaveShifts(q).map((s) => this.locate('exact', q.map((v) => v + s))));
+    let matches = 0;
+    let dups = 0;
+    const lists = [];
+    for (const { start, end, inner, edges } of found) {
+      matches += end - start;
+      for (const { sum } of inner) {
+        dups += sum.histo[m - 1] ?? 0;
+        lists.push(sum.ids);
+      }
+      for (const { leaf, from, to } of edges) {
+        for (let r = from; r < to; r++) if (leaf.dupo[r] >= m) dups++;
+        lists.push(leaf.ids.subarray(from, to));
+      }
+    }
+    return { matches, files: matches - dups, ids: SMALLEST(lists, k) };
+  }
+
   /** {files, ids}: all the files with the values q, ascending, or ids null when more than cap. */
   async findAll(mode, q, cap) {
     const r = await this.find(mode, q, this.m.k);
     if (r.files > cap) return { files: r.files, ids: null };
     if (r.files <= this.m.k) return { files: r.files, ids: r.ids };
+    if (mode === 'octave') {
+      // each shift has at most r.files <= cap files
+      const parts = await Promise.all(octaveShifts(q).map((s) => this.findAll('exact', Array.from(q, (v) => v + s), cap)));
+      const ids = new Set(parts.flatMap((p) => p.ids));
+      return { files: ids.size, ids: [...ids].sort((a, b) => a - b) };
+    }
     const { inner, edges } = await this.locate(mode, Uint8Array.from(q));
     const ids = new Set();
     for (const { leaf, from, to } of edges) for (let i = from; i < to; i++) ids.add(leaf.ids[i]);
@@ -407,7 +451,8 @@ export class StaticIndex {
     if (missing.length) {
       const entries = await this.docs(missing);
       const raws = await this.round(entries.map((e) => this.bytes('records', e.record, e.end - e.record)));
-      missing.forEach((id, j) => this.recordCache.set(id, parseRecord(raws[j], id, entries[j].family, this.m.sources)));
+      const records = await Promise.all(raws.map(inflate)); // each record is compressed alone
+      missing.forEach((id, j) => this.recordCache.set(id, parseRecord(records[j], id, entries[j].family, this.m.sources)));
     }
     return ids.map((id) => this.recordCache.get(id));
   }

@@ -1,20 +1,33 @@
-// The 4 search modes, as encode() of whatthemidi/index.py:
+// The 3 search modes, as whatthemidi/index.py:
 //
-//   exact             pitch
-//   octave            pitch % 12
-//   transpose         interval to the next note + 127
-//   transpose_octave  interval to the next note % 12
+//   exact      pitch
+//   octave     pitch, at every shift by whole octaves (octaveShifts()): the
+//              intervals of the query stay the same
+//   transpose  interval to the next note + 127 (any key, so any octave too)
 //
-// In the transposition modes a melody of n notes has n - 1 values: value i is
-// the interval from note i to note i + 1.
+// In "transpose" a melody of n notes has n - 1 values: value i is the
+// interval from note i to note i + 1.
 
 export const SEP = 255;
-export const MODES = ['exact', 'octave', 'transpose', 'transpose_octave'];
+export const MODES = ['exact', 'octave', 'transpose'];
 
-export const modeName = (octave, transpose) =>
-  transpose ? (octave ? 'transpose_octave' : 'transpose') : octave ? 'octave' : 'exact';
+/** The search mode. "Any key" already ignores the octave of the melody. */
+export const modeName = (octave, transpose) => (transpose ? 'transpose' : octave ? 'octave' : 'exact');
 
-export const isTranspose = (mode) => mode.startsWith('transpose');
+export const isTranspose = (mode) => mode === 'transpose';
+
+/** The shifts by whole octaves (0 too) that keep the pitches in 0..127. */
+export function octaveShifts(values) {
+  let lo = 127;
+  let hi = 0;
+  for (const v of values) {
+    lo = Math.min(lo, v);
+    hi = Math.max(hi, v);
+  }
+  const out = [];
+  for (let s = -12 * Math.floor(lo / 12); hi + s <= 127; s += 12) out.push(s);
+  return out;
+}
 
 // Python % is a floor modulo: the result is never negative
 export const mod12 = (x) => ((x % 12) + 12) % 12;
@@ -22,15 +35,18 @@ export const mod12 = (x) => ((x % 12) + 12) % 12;
 /** The values of a sequence of pitches in a mode (a query or a melody). */
 export function encode(pitches, mode) {
   const n = pitches.length;
-  if (mode === 'exact') return Uint8Array.from(pitches);
-  if (mode === 'octave') return Uint8Array.from(pitches, mod12);
+  if (mode === 'exact' || mode === 'octave') return Uint8Array.from(pitches); // "octave": searched at each shift
   if (!isTranspose(mode)) throw new Error(`unknown mode ${mode}`);
   const out = new Uint8Array(Math.max(0, n - 1));
-  for (let i = 0; i + 1 < n; i++) {
-    const d = pitches[i + 1] - pitches[i];
-    out[i] = mode === 'transpose' ? d + 127 : mod12(d);
-  }
+  for (let i = 0; i + 1 < n; i++) out[i] = pitches[i + 1] - pitches[i] + 127;
   return out;
+}
+
+/** Start of each match of the query (pitches, at least 2) in a melody (pitches), in a mode. */
+export function matchPositions(pitches, query, mode) {
+  if (mode === 'exact') return occurrences(Uint8Array.from(pitches), Uint8Array.from(query));
+  const found = occurrences(encode(pitches, 'transpose'), encode(query, 'transpose'));
+  return mode === 'transpose' ? found : found.filter((i) => mod12(pitches[i] - query[0]) === 0);
 }
 
 /** Start of each occurrence of pattern in text (overlapping ones too). */

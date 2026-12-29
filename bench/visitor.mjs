@@ -3,10 +3,9 @@
 // the results). Each visitor is a new Node process: empty caches and new
 // connections (TLS), as a new tab.
 //
-//   node bench/visitor.mjs --server http://127.0.0.1:8765 --static <url> --sqlite <bucket url> --db <prefix>
+//   node bench/visitor.mjs --server http://127.0.0.1:8765 --static <url>
 //
-// Options: --visitors (20), --queries (data/bench/all-queries.json), --reader
-// (the built reduck-sqlite reader), --out (a JSON file).
+// Options: --visitors (20), --queries (bench/queries.json), --out (a JSON file).
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -15,9 +14,8 @@ import { parseArgs } from 'node:util';
 
 const { values: a } = parseArgs({
   options: {
-    server: { type: 'string' }, static: { type: 'string' }, sqlite: { type: 'string' }, db: { type: 'string' },
-    reader: { type: 'string', default: '../../reduck-sqlite/reader/dist/index.js' },
-    queries: { type: 'string', default: 'data/bench/all-queries.json' }, visitors: { type: 'string', default: '20' },
+    server: { type: 'string' }, static: { type: 'string' },
+    queries: { type: 'string', default: 'bench/queries.json' }, visitors: { type: 'string', default: '20' },
     out: { type: 'string' }, one: { type: 'string' }, q: { type: 'string', multiple: true },
   },
 });
@@ -29,10 +27,6 @@ if (a.one) {
   let b;
   if (a.one === 'server') b = (await import('../web/src/lib/search/backends/server.js')).serverBackend(a.server);
   if (a.one === 'static') b = await (await import('../web/src/lib/search/backends/static.js')).staticBackend(a.static);
-  if (a.one === 'sqlite') {
-    const reader = await import(a.reader);
-    b = await (await import('../web/src/lib/search/backends/sqlite.js')).sqliteBackend(a.sqlite, a.db, { reader });
-  }
   await b.info();
   const out = { open: performance.now() - t, searches: [] };
   for (const [i, q] of a.q.entries()) {
@@ -47,16 +41,10 @@ if (a.one) {
   process.exit(0);
 }
 
-// {phrase}: the 4-note tokens of fts5.py, 8 hex digits each, one note more each
-const notesOf = (phrase) => {
-  const tokens = phrase.replace(/"/g, '').split(' ');
-  const hex = (t, i) => parseInt(t.slice(2 * i, 2 * i + 2), 16);
-  return [0, 1, 2, 3].map((i) => hex(tokens[0], i)).concat(tokens.slice(1).map((t) => hex(t, 3)));
-};
 // the page searches only queries of MIN_QUERY notes or more
 const { MIN_QUERY } = await import('../web/src/lib/search/core.js');
-const queries = JSON.parse(readFileSync(a.queries, 'utf8')).map((q) => notesOf(q.phrase)).filter((n) => n.length >= MIN_QUERY).map((n) => n.join(' '));
-const backends = ['server', 'static', 'sqlite'].filter((id) => a[id]);
+const queries = JSON.parse(readFileSync(a.queries, 'utf8')).map((q) => q.notes).filter((n) => n.length >= MIN_QUERY).map((n) => n.join(' '));
+const backends = ['server', 'static'].filter((id) => a[id]);
 const self = fileURLToPath(import.meta.url);
 const pct = (x, p) => [...x].sort((u, v) => u - v)[Math.min(x.length - 1, Math.floor(p * x.length))];
 const report = {};
@@ -65,7 +53,7 @@ for (const id of backends) {
   for (let v = 0; v < Number(a.visitors); v++) {
     // the same 2 queries for visitor v on every backend
     const qs = [queries[(2 * v) % queries.length], queries[(2 * v + 1) % queries.length]];
-    const args = [self, '--one', id, ...['server', 'static', 'sqlite', 'db', 'reader'].flatMap((k) => (a[k] ? [`--${k}`, a[k]] : []))];
+    const args = [self, '--one', id, ...['server', 'static'].flatMap((k) => (a[k] ? [`--${k}`, a[k]] : []))];
     for (const q of qs) args.push('--q', q);
     runs.push(JSON.parse(execFileSync(process.execPath, args, { encoding: 'utf8' }).trim().split('\n').at(-1)));
   }

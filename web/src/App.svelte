@@ -58,7 +58,7 @@
     if (octave) params.set('octave', '1');
     if (transpose) params.set('transpose', '1');
     if (url.has('backend') || id !== 'server') params.set('backend', id);
-    for (const k of ['static', 'sqlite', 'db']) if (url.has(k)) params.set(k, url.get(k));
+    if (url.has('static')) params.set('static', url.get('static'));
     history.replaceState(null, '', params.size ? `?${params}` : location.pathname);
 
     const rid = ++requestId;
@@ -164,7 +164,9 @@
     <Piano onnote={addNote} bind:octave={pianoOctave} />
 
     <div class="options">
-      <label><input type="checkbox" bind:checked={octave} /> Ignore octave</label>
+      <label title={transpose ? 'Any key already finds the melody in every octave' : 'The whole melody one or more octaves higher or lower'}>
+        <input type="checkbox" bind:checked={octave} disabled={transpose} /> Any octave
+      </label>
       <label><input type="checkbox" bind:checked={transpose} /> Any key (transposition)</label>
       <span class="examples">
         Examples:
@@ -203,7 +205,7 @@
           No exact match · {fmt(data.files_approximate)} approximate {data.files_approximate === 1 ? 'match' : 'matches'}
           (extra notes between your notes, or notes not found)
         {:else}
-          No match. Try fewer notes, “Ignore octave”, or “Any key”.
+          No match. Try fewer notes, “Any octave”, or “Any key”.
         {/if}
       </p>
       {#each data.results as result (result.doc)}

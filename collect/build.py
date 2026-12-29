@@ -17,7 +17,7 @@ result per family.
 
 The files are written in rank order: copies desc, then versions desc, then
 name. A search returns the first files that match, so every backend (the
-server, the static index, SQLite) gives the same results with no score. A
+server, the static index) gives the same results with no score. A
 melody is cut at MAX_NOTES notes: longer files are medleys or generated
 data, and the readers then read a bounded record per file.
 """

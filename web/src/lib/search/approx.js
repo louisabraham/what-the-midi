@@ -32,10 +32,10 @@ export const penalty = (a) =>
  * Best alignment of the query (pitches) in window (pitches), as align() of
  * approx.py: {score, inserted, skipped, matched (indexes in window), above}, or null.
  */
-export function align(window, query, octave, shift) {
+export function align(window, query, shift) {
   const m = query.length;
   const w = window.length;
-  const match = (i, j) => (octave ? mod12(window[j] - query[i] - shift) === 0 : window[j] === query[i] + shift);
+  const match = (i, j) => window[j] === query[i] + shift;
   // costs[dj][j]: cost of the dj - 1 extra notes between a melody note at j - dj and the next one at j
   const costs = [null, new Float64Array(w)];
   for (let dj = 2; dj <= MAX_INSERT + 1; dj++) {
@@ -114,7 +114,9 @@ export function align(window, query, octave, shift) {
 export function alignFile(pitches, query, octave, transpose) {
   const m = query.length;
   if (m < MIN_NOTES) return [];
-  const mode = transpose ? (octave ? 'transpose_octave' : 'transpose') : octave ? 'octave' : 'exact';
+  // "octave" and "transpose": seeds of intervals; "octave" keeps the shifts of whole octaves
+  const moved = transpose || octave;
+  const mode = moved ? 'transpose' : 'exact';
   const text = encode(pitches, mode);
   const q = encode(query, mode);
   const seed = SEED_MIN - (isTranspose(mode) ? 1 : 0); // values of a seed of SEED_MIN notes
@@ -122,8 +124,8 @@ export function alignFile(pitches, query, octave, transpose) {
   const hits = [];
   for (let qi = 0; qi + seed <= q.length; qi++) {
     for (const x of occurrences(text, q.subarray(qi, qi + seed))) {
-      let shift = transpose ? pitches[x] - query[qi] : 0;
-      if (transpose && octave) shift = mod12(shift);
+      const shift = moved ? pitches[x] - query[qi] : 0;
+      if (!transpose && mod12(shift) !== 0) continue;
       hits.push({ x, qi, shift });
     }
   }
@@ -150,7 +152,7 @@ export function alignFile(pitches, query, octave, transpose) {
     if (r.coverage < m * 0.4) break;
     const lo = Math.max(0, r.first.x - r.first.qi * (MAX_INSERT + 1) - 1);
     const hi = Math.min(pitches.length, r.last.x + (m - r.last.qi) * (MAX_INSERT + 1) + 1);
-    const a = align(pitches.slice(lo, hi), query, octave, r.shift);
+    const a = align(pitches.slice(lo, hi), query, r.shift);
     if (!a) continue;
     const quality = a.score / m;
     if (quality < MIN_QUALITY) continue;

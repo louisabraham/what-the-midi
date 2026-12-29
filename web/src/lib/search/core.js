@@ -15,14 +15,14 @@
 // one family (near copies, excerpts, transposed copies) show as one result.
 
 import { alignFile, MIN_NOTES, penalty } from './approx.js';
-import { encode, isTranspose, modeName, occurrences } from './modes.js';
+import { encode, isTranspose, matchPositions, modeName } from './modes.js';
 import { secondsOf } from './tempo.js';
 
 export const MAX_NOTES = 64;
-export const MIN_QUERY = 6; // shorter queries: the SQLite tokens are 6 notes long (whatthemidi/sqlite_export.py)
+export const MIN_QUERY = 6; // notes of the shortest query
 export const LIMIT = 10;
 export const K = 50; // files asked to find(): enough for LIMIT families
-export const FILES_CAP = 10_000; // files counted, at most (SQLite cannot count more fast)
+export const FILES_CAP = 10_000; // files counted, at most
 export const CONTEXT = 8; // notes shown before and after a match
 export const MAX_POSITIONS = 10; // occurrence times listed per file
 export const SEED_FILES = 5_000; // approximate search: pieces in more files are not used
@@ -98,7 +98,7 @@ export async function search(backend, { notes, octave = false, transpose = false
   const shown = collapse(found.ids.slice(0, families.length), families, limit);
   const records = await backend.records(shown.map((s) => s.id));
   const results = records.map((r, i) => {
-    const positions = occurrences(encode(r.pitches, mode), values);
+    const positions = matchPositions(r.pitches, notes, mode);
     if (!positions.length) throw new Error(`${backend.id}: file ${r.id} does not contain the query`);
     return { ...card(r, positions, notes.length, context, { similar: shown[i].similar }), ...contextOf(r, positions[0], notes.length, context) };
   });
@@ -133,7 +133,7 @@ export async function search(backend, { notes, octave = false, transpose = false
  */
 async function approximateResults(backend, notes, mode, octave, transpose, exclude, context, max = CANDIDATES) {
   const values = encode(notes, mode);
-  const w = isTranspose(mode) ? 3 : 4; // values of 4 notes
+  const w = isTranspose(mode) ? 3 : 4; // values of 4 notes ("octave": exact pitches, at each octave shift)
   const seeds = new Map();
   for (let i = 0; i + w <= values.length; i++) seeds.set(values.subarray(i, i + w).join(','), values.subarray(i, i + w));
   const [found, info] = await Promise.all([backend.find(mode, [...seeds.values()], { allCap: SEED_FILES }), backend.info()]);
