@@ -8,6 +8,8 @@ uv run collect/run.py metadata                  # titles from the GigaMIDI CSV (
 uv run collect/run.py neardup                   # group the near duplicates
 uv run collect/run.py build data/db-all         # build the index
 uv run what-the-midi serve data/db-all
+uv run collect/run.py families data/db-all      # group the variants (see "Families")
+uv run collect/run.py report data/db-all        # the numbers of the page "Sources" of the web app
 ```
 
 Without source names, `all`, `download` and `ingest` process all the
@@ -30,6 +32,7 @@ collections.
 | `neardup.py`  | Groups the almost identical melodies                                             |
 | `build.py`    | Builds the index from the stored melodies                                        |
 | `families.py` | Groups the files of an index in families, for the search results                 |
+| `report.py`   | Writes the numbers of the page "Sources" (`web/src/sources.json`)                |
 | `evaluate.py` | Searches 10 known tunes and prints the rank of the right piece                   |
 | `run.py`      | Command line                                                                     |
 
@@ -108,8 +111,8 @@ M melodies), in the top 50 rows, the copies of the same melody went from
 
 ## Results (November 2026)
 
-One melody per voice (`whatthemidi/midi.py`), 21 November 2026. GigaMIDI
-is not in this ingest: its download needs an account.
+One melody per voice (`whatthemidi/midi.py`), 21 November 2026, and
+GigaMIDI on 29 December 2026.
 
 | Source        | Files          | Same bytes | Same voice  | No voice  | Errors | New voices    | Notes      |
 | ------------- | -------------- | ---------- | ----------- | --------- | ------ | ------------- | ---------- |
@@ -122,7 +125,8 @@ is not in this ingest: its download needs an account.
 | bread         | 943,109        | 695,909    | 382,350     | 6,282     | 288    | 268,785       | 116 M      |
 | monster       | 2,335,783      | 90,444     | 3,516,225   | 366,063   | 61     | 2,241,211     | 525 M      |
 | sourdough     | 4,979,331      | 598,662    | 2,718,537   | 723,490   | 1,899  | 4,837,160     | 975 M      |
-| **total**     | **9,202,340**  |            |             |           |        | **9,218,425** | **2.23 G** |
+| gigamidi      | 2,136,218      | 716,855    | 2,107,676   | 295,457   | 0      | 550,790       | 162 M      |
+| **total**     | **11,338,558** |            |             |           |        | **9,769,215** | **2.39 G** |
 
 "Same voice" counts the voices found before (in a file of a row above, or
 twice in one file). "No voice": no voice of at least 8 notes. The index

@@ -28,7 +28,7 @@ uv run what-the-midi search data/db "E5 D#5 E5 D#5 E5 B4 D5 C5 A4"
 uv run what-the-midi search data/db "E E F G G F E D" --transpose
 ```
 
-[`collect/`](collect/README.md) downloads 9 public collections (the 130k
+[`collect/`](collect/README.md) downloads 10 public collections (the 130k
 files of https://redd.it/3ajwe4, Lakh MIDI, Los Angeles MIDI, GigaMIDI…),
 removes the files with the same bytes or the same melody, groups the
 almost identical melodies, and builds the index (`--limit 100000`: the
@@ -58,6 +58,9 @@ uv run what-the-midi static data/db data/static --upload s3://<bucket>/static/v3
 # http://127.0.0.1:8765/?backend=static&static=<url>
 node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static
 ```
+
+The page "Sources" (`web/sources.html`) lists the collections and explains
+the processing. Its numbers come from `collect/run.py report data/db-all`.
 
 The page takes the default URL of the static index from `VITE_STATIC_URL`
 in `web/.env.local` (not in git).
@@ -160,8 +163,8 @@ range. The summaries of `whatthemidi/summary.py` give the number of
 files and the first files of a range without reading it: for each block
 of 4,096 suffixes, its 50 smallest file ids and how many of its suffixes
 repeat a file. On the 10 tunes of `collect/evaluate.py`, this order puts
-the right piece first for 8 tunes, against 7 for the score of the
-server before (`log2(1 + matches) + log2(copies)`).
+the right piece first for 8 tunes, and in the first 10 results for all
+of them (full index, 29 December 2026).
 
 A query has 6 to 64 notes. The
 page shows 10 results.
@@ -212,19 +215,19 @@ On an Apple M4 Max (16 cores, 128 GB RAM):
 | Index                              | Files  | Unique melodies        | Notes | Index on disk  | Build  |
 | ---------------------------------- | ------ | ---------------------- | ----- | -------------- | ------ |
 | Lakh `clean_midi`                  | 17k    | 14k                    | 24 M  | 0.6 GB         | 4 s    |
-| 9 public collections (`collect/`)  | 9.2 M  | 9.2 M voices, 7.2 M families | 2.17 G | 34 GB, 2 parts | 12 min |
+| 10 public collections (`collect/`) | 11.3 M | 9.8 M voices, 7.6 M families | 2.33 G | 37 GB, 2 parts | 11 min |
 
-- The index on disk: 34 GB with the 2 texts and their summaries.
-- Summaries (`summarize`): 21 min for 4 texts, 19 GB of RAM. Families: 6
-  min, 11 GB.
+- The index on disk: 37 GB with the 2 texts and their summaries.
+- Summaries (`summarize`) of the 2 texts and families, at the same time:
+  12 min.
 - Search in the full index: 1 to 2 ms, about 30 ms when the disk cache
   is cold.
 - The server keeps the file names and titles in RAM (1.7 GB for the full
   index) and memory-maps the rest.
 - The build needs about 52 GB of RAM for the full index.
-- With no server, from S3, the open and the first search of a new
-  visitor: 1.2 s (`bench/visitor.mjs`, version 2 of the static index,
-  queries of 6 notes or more; see `bench/README.md`).
+- With no server, from S3, the open and the first results of a new
+  visitor: 0.55 s (version 3 of the static index, 9.2 M voices, queries of
+  6 notes or more; see `bench/README.md`).
 
 ## API
 

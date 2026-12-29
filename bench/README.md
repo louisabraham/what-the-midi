@@ -103,3 +103,34 @@ results (`results/visitor-s3-all.json`).
 
 The development collection (`data/db-lakhv`, 86,750 voices, 26.3 M
 notes): 459 MB instead of 2,093 MB.
+
+### Speed of version 3
+
+29 December 2026, 9.2 M voices, from S3 (eu-west-3). Each visitor is a new
+Node process. The 2 versions take turns on the same queries.
+
+| Mode | Version | Open + 1st search (p90) | GETs, KB of the open and the search |
+| --- | --- | --- | --- |
+| exact (20 visitors) | 2 | 588 ms (706 ms) | 11, 273 KB |
+| exact | 3 | 545 ms (708 ms) | 11, 268 KB |
+| any octave (12) | 2 (each note in its pitch class) | 641 ms (697 ms) | 10, 268 KB |
+| any octave | 3 (8 to 10 shifts) | 576 ms (625 ms) | 29, 1,480 KB |
+| any key (12) | 2 | 596 ms (706 ms) | 9, 265 KB |
+| any key | 3 | 584 ms (677 ms) | 9, 187 KB |
+
+The times are to the first results, without the approximate search. Version
+3 has the speed of version 2 with a quarter of the storage.
+
+### R2 and a CDN
+
+- **`r2.dev` cannot serve the page.** It limits the rate of the requests and
+  answers 429: one search sends 10 to 30 GETs at the same time. It also has
+  no cache. A bucket needs its own domain.
+- **One GET of 32 KB, one after the other** (40 each, new places in the
+  files): S3 89 ms (p90 116 ms), R2 with `r2.dev` 148 ms (p90 390 ms). So R2
+  needs the cache of its domain to be as fast as S3.
+- **Not measured:** the cache on a domain. From the Cloudflare docs: the
+  free plan caches files of up to 512 MB, and `.bin` files by default. The
+  part files are 256 MiB. "Origin Range Requests", a setting in a Cache
+  Rule, reads only blocks of 1 MiB from the bucket for a part that is not
+  in the cache. "Smart Tiered Cache" adds a second cache near the bucket.

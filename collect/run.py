@@ -9,6 +9,7 @@
     uv run collect/run.py neardup                     # group near duplicates
     uv run collect/run.py build data/db-all
     uv run collect/run.py families data/db-all       # family of each file (doc_family.npy)
+    uv run collect/run.py report data/db-all         # the numbers of the page "Sources"
 
 Sources are processed in the order of sources.SOURCES, whatever the order
 on the command line: the first source keeps the name of a melody.
@@ -23,9 +24,9 @@ from sources import BY_NAME, SOURCES
 
 ROOT = Path(__file__).resolve().parent.parent / "data"
 
-# disk use per note, measured on the first collections
-INDEX_BYTES_PER_NOTE = 24.5
-STORE_BYTES_PER_NOTE = 3.0
+# disk use per note, measured on the full collection (2.2 G notes, 2 texts)
+INDEX_BYTES_PER_NOTE = 16.5
+STORE_BYTES_PER_NOTE = 4.5
 FREE_MARGIN = 10 * 2**30  # the index must leave 10 GiB free
 
 
@@ -84,6 +85,8 @@ def main():
     p = sub.add_parser("families", help="group the files of an index in families (doc_family.npy)")
     p.add_argument("db_dir", type=Path)
     p.add_argument("-j", "--jobs", type=int, default=None)
+    p = sub.add_parser("report", help="write the numbers of the page Sources (web/src/sources.json)")
+    p.add_argument("db_dir", type=Path)
     args = parser.parse_args()
 
     archives, store = args.data / "archives", args.store or args.data / "store"
@@ -141,6 +144,10 @@ def main():
         from families import group as group_families
 
         print(json.dumps(group_families(args.db_dir, jobs=args.jobs), indent=1))
+    elif args.command == "report":
+        from report import report
+
+        print(json.dumps(report(store, args.db_dir), indent=1))
 
 
 if __name__ == "__main__":

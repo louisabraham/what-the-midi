@@ -133,6 +133,7 @@
     <p>
       Search a melody in
       {#if info}{fmt(info.files)} MIDI files ({fmt(info.notes)} notes){:else}a MIDI collection{/if}.
+      <a href="sources.html">Where do they come from?</a>
     </p>
     <fieldset class="backends">
       <legend>Search on</legend>
@@ -231,6 +232,9 @@
   .top p {
     margin: 4px 0 0;
     color: var(--muted);
+  }
+  .top a {
+    color: var(--accent);
   }
   .search {
     display: flex;

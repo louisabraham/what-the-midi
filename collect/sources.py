@@ -22,6 +22,9 @@ class Source:
     huggingface_files: list[str] = field(default_factory=list)
     gated: bool = False  # needs a Hugging Face token (HF_TOKEN) with access granted
     notes: str = ""
+    about: str = ""  # for the page "Sources" of the web app
+    credit: str = ""  # the work that the authors ask to cite
+    credit_url: str = ""
 
 
 HF = "https://huggingface.co/datasets"
@@ -34,6 +37,9 @@ SOURCES = [
         license="CC-BY 4.0",
         urls=["http://hog.ee.columbia.edu/craffel/lmd/clean_midi.tar.gz"],
         notes="17k files named Artist/Title.mid",
+        about="The part of the Lakh dataset with files named by artist and title.",
+        credit="Colin Raffel, PhD thesis, 2016",
+        credit_url="https://colinraffel.com/projects/lmd/",
     ),
     Source(
         name="midiman",
@@ -43,6 +49,7 @@ SOURCES = [
         archive_org="midiman_melody_kit_1.0_2015-06",
         archive_org_pattern=r"\.zip$",
         notes="130k files, deduplicated by checksum by its author",
+        about="Files from about 200 websites, collected by a Reddit user in 2015.",
     ),
     Source(
         name="magic_of_midi",
@@ -52,6 +59,7 @@ SOURCES = [
         archive_org="themagicofmidiv1",
         archive_org_pattern=r"\.7z$",
         notes="169k files, includes the MIDIMAN collection",
+        about="A large collection from the Internet Archive. It contains MIDIMAN.",
     ),
     Source(
         name="geocities",
@@ -62,6 +70,7 @@ SOURCES = [
         archive_org_pattern=r"\.7z$",
         notes="51k files with their web names; the original item "
               "(archiveteam-geocities-midi-collection-2009) is access-restricted",
+        about="Files from the personal pages of GeoCities, saved before it closed in 2009.",
     ),
     Source(
         name="lakh_full",
@@ -70,6 +79,9 @@ SOURCES = [
         license="CC-BY 4.0",
         urls=["http://hog.ee.columbia.edu/craffel/lmd/lmd_full.tar.gz"],
         notes="178k files named by MD5",
+        about="Files from the web, named by checksum.",
+        credit="Colin Raffel, PhD thesis, 2016",
+        credit_url="https://colinraffel.com/projects/lmd/",
     ),
     Source(
         name="los_angeles",
@@ -79,6 +91,7 @@ SOURCES = [
         huggingface="projectlosangeles/Los-Angeles-MIDI-Dataset",
         huggingface_files=["Los-Angeles-MIDI-Dataset-Ver-4-0-CC-BY-NC-SA.zip"],
         notes="405k files, deduplicated by its author",
+        about="A collection for music research and AI.",
     ),
     Source(
         name="gigamidi",
@@ -89,6 +102,9 @@ SOURCES = [
         huggingface_files=["Final_GigaMIDI_V2.0_Final.zip"],
         gated=True,
         notes="2.1M files; accept the terms on the dataset page first",
+        about="A research dataset. It also gave us the artist and the title of many files of the other collections.",
+        credit="Lee et al., The GigaMIDI Dataset, TISMIR 8(1), 2025",
+        credit_url="https://doi.org/10.5334/tismir.203",
     ),
     Source(
         name="bread",
@@ -98,6 +114,7 @@ SOURCES = [
         huggingface="breadlicker45/bread-midi-dataset",
         huggingface_files=["bread-midi-dataset.zip"],
         notes="851k files",
+        about="A collection published on Hugging Face.",
     ),
     Source(
         name="monster",
@@ -107,6 +124,7 @@ SOURCES = [
         huggingface="projectlosangeles/Monster-MIDI-Dataset",
         huggingface_files=["Monster-MIDI-Dataset-Ver-1-0-CC-BY-NC-SA.zip"],
         notes="1M+ files, rewritten by its author: MD5s differ from the originals",
+        about="Files from many collections, all written again by its author.",
     ),
     Source(
         name="sourdough",
@@ -116,6 +134,7 @@ SOURCES = [
         huggingface="BreadAi/Sourdough-midi-dataset",
         huggingface_files=["archive.zip"],
         notes="5M files (claimed), deduplicated with fdupes",
+        about="The largest collection: 5 million files.",
     ),
 ]
 

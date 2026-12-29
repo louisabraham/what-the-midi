@@ -16,8 +16,8 @@ from whatthemidi.index import open_database  # noqa: E402
 from whatthemidi.notes import parse_query  # noqa: E402
 
 TUNES = [  # (name, query, any key, pattern of the right file)
-    ("Für Elise", "E5 D#5 E5 D#5 E5 B4 D5 C5 A4", False, r"elise"),
-    ("Für Elise + pickup", "E5 D#5 E5 D#5 E5 B4 D5 C5 A4 C4 E4 A4 B4", False, r"elise"),
+    ("Für Elise", "E5 D#5 E5 D#5 E5 B4 D5 C5 A4", False, r"elise|f(ue?|ü)r[ _]?el"),
+    ("Für Elise + pickup", "E5 D#5 E5 D#5 E5 B4 D5 C5 A4 C4 E4 A4 B4", False, r"elise|f(ue?|ü)r[ _]?el"),
     ("Italian Concerto 3", "A#5 F5 E5 F5 A#5 F5 A5 F5 G5 F5 E5 F5 G5 F5 A5 F5 A#5 F5 E5 F5 A#5",
      False, r"971|italian"),
     ("Italian Concerto 1", "F5 A4 A#4 C5 D5 C5 F5 A#4", False, r"971|italian"),

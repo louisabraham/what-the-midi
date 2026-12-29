@@ -1,8 +1,10 @@
 import io
+import json
 import sys
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tests.conftest import write_midi
@@ -11,6 +13,7 @@ from whatthemidi.index import Database, MultiDatabase, open_database
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "collect"))
 from build import build  # noqa: E402
 from ingest import connect, ingest  # noqa: E402
+from report import report  # noqa: E402
 
 X = [60, 62, 64, 65, 67, 69, 71, 72, 74]
 Y = [72, 71, 69, 67, 65, 64, 62, 60, 59]
@@ -126,3 +129,16 @@ def test_titles_name_checksum_files(tmp_path):
     # "b/" is the directory of all the other files of the source: it is removed
     assert sorted(db.names) == ["AC∕DC - Back in Black", "fedcba9876543210fedcba9876543210.mid"]
     assert db.search(X[:4])["results"][0]["title"] == "AC/DC - Back in Black"
+
+
+def test_report(store, tmp_path):
+    """The numbers of the page Sources."""
+    build(store, tmp_path / "db")
+    np.save(tmp_path / "db" / "doc_family.npy", np.array([0, 1, 1], np.uint32))
+    data = report(store, tmp_path / "db", tmp_path / "sources.json")
+    assert (data["files"], data["different_files"], data["short"], data["errors"]) == (8, 7, 1, 1)
+    assert (data["melodies"], data["notes"]) == (3, 27)
+    assert data["families"] == 2
+    page = json.loads((tmp_path / "sources.json").read_text())
+    assert [c["name"] for c in page["collections"]] == ["midiman", "lakh_clean"]  # the order of the ingest
+    assert all(c["title"] and c["about"] and c["license"] for c in page["collections"])
