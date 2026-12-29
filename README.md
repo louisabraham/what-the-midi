@@ -80,8 +80,8 @@ in `web/.env.local` (not in git).
   at 2 octaves once. Each node is compressed with deflate, and a leaf
   stores the file of each suffix and its start in the file, not its
   position in the whole text; each record is compressed alone too. About
-  8.7 bytes per note and tree: 42.8 GB for the full collection (19.0 GB
-  exact, 18.9 GB any key, 4.9 GB of text, docs and records), in files of
+  8.7 bytes per note and tree: 46.4 GB for the full collection (20.6 GB
+  exact, 20.5 GB any key, 5.3 GB of text, docs and records), in files of
   256 MiB (a CDN caches them).
   Version 2 had 4 trees of 18 bytes per note: 167 GB. Build: 57 min, 47
   GB of RAM; `--upload` sends each part during the build.

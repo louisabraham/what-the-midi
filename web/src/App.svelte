@@ -132,7 +132,7 @@
     <h1>What the MIDI</h1>
     <p>
       Search a melody in
-      {#if info}{fmt(info.files)} MIDI files ({fmt(info.notes)} notes){:else}a MIDI collection{/if}.
+      {#if info}{fmt(info.files)} melodies ({fmt(info.notes)} notes) from public MIDI files{:else}a MIDI collection{/if}.
       <a href="sources.html">Where do they come from?</a>
     </p>
     <fieldset class="backends">

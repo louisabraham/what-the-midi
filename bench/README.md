@@ -101,6 +101,10 @@ results (`results/visitor-s3-all.json`).
 | Total on S3 | 166.7 GB ($4.00 per month) | 42.8 GB ($1.03 per month) |
 | Build | 3.9 h with the upload, 44 GB of RAM | 57 min, 47 GB of RAM (the leaves: 5 min per tree) |
 
+With GigaMIDI (29 December 2026: 9.8 M voices, 2.33 G notes): 46.4 GB, 57
+min, 47 GB of RAM. The server and the static index gave the same results in
+585 searches.
+
 The development collection (`data/db-lakhv`, 86,750 voices, 26.3 M
 notes): 459 MB instead of 2,093 MB.
 
@@ -129,6 +133,16 @@ The times are to the first results, without the approximate search. Version
 - **One GET of 32 KB, one after the other** (40 each, new places in the
   files): S3 89 ms (p90 116 ms), R2 with `r2.dev` 148 ms (p90 390 ms). So R2
   needs the cache of its domain to be as fast as S3.
+- **R2 with no cache is about 2 times slower than S3.** The index with
+  GigaMIDI (9.8 M voices), new visitors, signed GETs on the S3 address of R2,
+  a few minutes after the upload:
+
+  | Mode | Open + 1st search on R2 (p90) | On S3, 9.2 M voices |
+  | --- | --- | --- |
+  | exact (20 visitors) | 1,267 ms (1,994 ms) | 545 ms (708 ms) |
+  | any octave (12) | 1,440 ms (1,748 ms) | 576 ms (625 ms) |
+  | any key (12) | 1,259 ms (1,781 ms) | 584 ms (677 ms) |
+
 - **Not measured:** the cache on a domain. From the Cloudflare docs: the
   free plan caches files of up to 512 MB, and `.bin` files by default. The
   part files are 256 MiB. "Origin Range Requests", a setting in a Cache
