@@ -13,7 +13,7 @@ Requirements: [uv](https://docs.astral.sh/uv/) and Node.js.
 
 ```sh
 uv sync
-(cd web && npm install && npm run build)
+(cd web && npm install && npm run build:server)
 
 # index a directory of MIDI files
 uv run what-the-midi index path/to/midi/files data/db
@@ -34,13 +34,14 @@ removes the files with the same bytes or the same melody, groups the
 almost identical melodies, and builds the index (`--limit 100000`: the
 100,000 first files only, for development).
 
-Frontend development: run `serve` on port 8765, then `npm run dev` in
-`web/`. Vite sends `/api` requests to the server.
+Frontend development: run `serve` on port 8765, then `npm run dev:server`
+in `web/`. Vite sends `/api` requests to the server.
 
 ### One page, 2 backends
 
-The page has a switch, "Search on": the same search, the same results,
-from 2 backends, both on suffix arrays. The search runs in the page
+The normal build of the page (`npm run build`) reads the static index only.
+`npm run build:server` adds the server and a switch, "Search on": the same
+search, the same results, from 2 backends, both on suffix arrays. The search runs in the page
 (`web/src/lib/search/`); a backend gives only 4 primitives: the number of
 files and the first files that contain a pattern, all the files of a rare
 pattern, the family of a file, and the record of a file (name, metadata,
@@ -59,6 +60,11 @@ uv run what-the-midi pack data/static data/static-pack   # one file, for Hugging
 # http://127.0.0.1:8765/?backend=static&static=<url>
 node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static
 ```
+
+**The public page** is https://louisabraham.github.io/what-the-midi/ (GitHub
+Pages, no server). `.github/workflows/pages.yml` builds it
+(`npm run build`) and publishes it at each push to `master` that changes
+`web/`.
 
 **Hugging Face** hosts the full index for free:
 `https://huggingface.co/datasets/louisabraham/what-the-midi-index/resolve/main`.

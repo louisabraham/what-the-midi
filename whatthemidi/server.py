@@ -164,7 +164,7 @@ def make_app(db: Database, static_dir=DEFAULT_STATIC, name="") -> web.Applicatio
     else:
         async def no_frontend(request):
             return web.Response(
-                text="Frontend not built: run `npm install && npm run build` in web/.\n"
+                text="Frontend not built: run `npm install && npm run build:server` in web/.\n"
                      "The API is at /api/search?q=C4+D4+E4\n"
             )
 

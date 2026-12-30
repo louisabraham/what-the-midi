@@ -15,7 +15,7 @@
 
   const url = new URLSearchParams(location.search);
   const remembered = (() => { try { return localStorage.getItem('backend'); } catch { return null; } })();
-  let backendId = $state([url.get('backend'), remembered, 'server'].find((b) => BACKENDS.some((x) => x.id === b)));
+  let backendId = $state([url.get('backend'), remembered, BACKENDS[0].id].find((b) => BACKENDS.some((x) => x.id === b)));
   let query = $state(url.get('q') ?? '');
   let octave = $state(url.get('octave') === '1');
   let transpose = $state(url.get('transpose') === '1');
@@ -57,7 +57,7 @@
     if (q.trim()) params.set('q', q.trim());
     if (octave) params.set('octave', '1');
     if (transpose) params.set('transpose', '1');
-    if (url.has('backend') || id !== 'server') params.set('backend', id);
+    if (url.has('backend') || id !== BACKENDS[0].id) params.set('backend', id);
     if (url.has('static')) params.set('static', url.get('static'));
     history.replaceState(null, '', params.size ? `?${params}` : location.pathname);
 
@@ -136,12 +136,14 @@
       <a href="sources.html">Where do they come from?</a>
     </p>
     <fieldset class="backends">
-      <legend>Search on</legend>
-      {#each BACKENDS as b (b.id)}
-        <label title={b.about}><input type="radio" name="backend" value={b.id} bind:group={backendId} /> {b.label}</label>
-      {/each}
+      {#if BACKENDS.length > 1}
+        <legend>Search on</legend>
+        {#each BACKENDS as b (b.id)}
+          <label title={b.about}><input type="radio" name="backend" value={b.id} bind:group={backendId} /> {b.label}</label>
+        {/each}
+      {/if}
       <span class="status" class:error={opened?.error}>
-        {#if opened?.error}cannot open: {opened.error}{:else if opened}opened in {Math.round(opened.ms)} ms{:else}opening…{/if}
+        {#if opened?.error}cannot open: {opened.error}{:else if !opened}opening…{:else if BACKENDS.length > 1}opened in {Math.round(opened.ms)} ms{/if}
       </span>
     </fieldset>
   </header>
