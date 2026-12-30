@@ -176,5 +176,19 @@ a new visitor: headless Chrome with an empty profile. Medians (p90):
   That is about 20 to 28 searches with approximate results.
 - The first visitors after the upload waited 3 to 4 s (measured with the
   browser cache on).
-- **Not measured:** the full index (46.4 GB). Its trees have one more level,
-  so one more round of GETs.
+
+The full index (9.8 M melodies, 46.4 GB, 181 files) in
+`louisabraham/what-the-midi-index`; upload: 9 minutes. The same test, 12
+visitors per mode, open + exact results, medians (p90):
+
+| Mode | New search | The same search again | GETs |
+| --- | --- | --- | --- |
+| exact | 1,924 ms (2,568 ms) | 972 ms (1,053 ms) | 7 |
+| any octave | 2,327 ms (2,914 ms) | 1,322 ms (1,616 ms) | 30 |
+| any key | 2,095 ms (2,893 ms) | 1,242 ms (1,670 ms) | 8 |
+
+- **A range that was not read before is slow:** the CDN of Hugging Face gets
+  it from its storage first. The first 10 visitors after the upload waited
+  3.5 to 7.1 s.
+- With approximate results, for searches already done before (4 visitors per
+  mode): 3.5 to 3.7 s, 118 to 208 GETs.
