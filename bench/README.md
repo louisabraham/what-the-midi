@@ -46,7 +46,9 @@ results (`results/visitor-s3-all.json`).
   rounds small: 2 per search, for any query length or collection size.
 - **In a browser,** S3 gives at most 6 connections (HTTP/1.1), so the
   searches with many GETs are slower than in Node. A CDN with HTTP/2
-  (CloudFront, R2) removes this limit.
+  (CloudFront, R2) removes this limit. Chrome also does the GETs of one file
+  one after the other when its cache is on, so the reader uses
+  `cache: 'no-store'` for range GETs (see "Hugging Face").
 - A public page needs a CORS rule that allows the `Range` header.
 
 ## Version 3: 2 trees, compressed nodes, "any octave"
@@ -153,3 +155,26 @@ The times are to the first results, without the approximate search. Version
   part files are 256 MiB. "Origin Range Requests", a setting in a Cache
   Rule, reads only blocks of 1 MiB from the bucket for a part that is not
   in the cache. "Smart Tiered Cache" adds a second cache near the bucket.
+
+## Hugging Face: a free host
+
+30 December 2026, the small index (lakh_clean: 86,750 melodies, 459 MB) in a
+public dataset, `louisabraham/what-the-midi-index-test`. Address of the
+index: `https://huggingface.co/datasets/<name>/resolve/main`. Each search is
+a new visitor: headless Chrome with an empty profile. Medians (p90):
+
+| Mode | Open + exact results (12 visitors) | With approximate results (4) | GETs |
+| --- | --- | --- | --- |
+| exact | 559 ms (844 ms) | 1,288 ms (1,322 ms) | 4, then 105 |
+| any octave | 847 ms (907 ms) | 1,678 ms (1,729 ms) | 19, then 153 |
+| any key | 748 ms (983 ms) | 1,399 ms (1,688 ms) | 5, then 111 |
+
+- **The browser cache made it slow.** With the cache of Chrome on, the
+  approximate results took 10 to 18 s: the GETs of one file waited for each
+  other. With `cache: 'no-store'`: 1.2 to 1.9 s, the same results.
+- **Limit:** 3,000 file GETs per 5 minutes for each IP address, then 429.
+  That is about 20 to 28 searches with approximate results.
+- The first visitors after the upload waited 3 to 4 s (measured with the
+  browser cache on).
+- **Not measured:** the full index (46.4 GB). Its trees have one more level,
+  so one more round of GETs.

@@ -96,13 +96,9 @@ export function httpStore(base, { headers = {}, fetch: f = (...a) => globalThis.
       return (await load(key, { headers })).b;
     },
     async getRange(key, off, n) {
-      const get = async (init) => {
-        const { res, b } = await load(key, { ...init, headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } });
-        return res.status === 206 ? b : b.subarray(off, off + n); // a server that ignores Range
-      };
-      const b = await get({});
-      // a browser cache can join cached and new pieces of an object wrongly: GET it again
-      return b.length < n ? get({ cache: 'no-store' }) : b;
+      // no-store: with its cache, Chrome does the GETs of one file one after the other (100 GETs: 10 s, not 1 s)
+      const { res, b } = await load(key, { cache: 'no-store', headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } });
+      return res.status === 206 ? b : b.subarray(off, off + n); // a server that ignores Range
     },
   };
 }
