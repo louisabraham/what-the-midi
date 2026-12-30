@@ -192,3 +192,21 @@ visitors per mode, open + exact results, medians (p90):
   3.5 to 7.1 s.
 - With approximate results, for searches already done before (4 visitors per
   mode): 3.5 to 3.7 s, 118 to 208 GETs.
+
+### One file, one address
+
+Hugging Face redirects each GET to an address of its CDN (about 0.1 s). The
+address is valid for the whole file, for 1 hour, and the GETs on it do not
+count in the limit. So the index is one file (`what-the-midi pack`), and the
+reader keeps the address after the first GET. The same test, medians (p90):
+
+| Mode | New search | The same search again | With approximate results: new, again (4 visitors) |
+| --- | --- | --- | --- |
+| exact | 1,329 ms (1,635 ms) | 453 ms (486 ms) | 2,195 ms, 685 ms |
+| any octave | 1,441 ms (1,650 ms) | 499 ms (578 ms) | 2,556 ms, 919 ms |
+| any key | 1,413 ms (1,766 ms) | 465 ms (506 ms) | 2,604 ms, 1,081 ms |
+
+- 181 files before: 1.9 to 2.3 s for a new search, 1.0 to 1.3 s again.
+- A visitor now uses 2 GETs of the limit of 3,000 per 5 minutes: the
+  manifest and the first GET of the index.
+- When an address fails (too old), the reader asks for a new one.

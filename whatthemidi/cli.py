@@ -47,6 +47,10 @@ def main(argv=None):
                    help="s3://bucket/prefix: send each file when it is complete, then delete it (aws CLI)")
     p.add_argument("--jobs", type=int, default=4, help="parallel uploads")
 
+    p = sub.add_parser("pack", help="write a static index as one file, for Hugging Face")
+    p.add_argument("static_dir")
+    p.add_argument("out_dir")
+
     p = sub.add_parser("serve-static", help="serve a static index on HTTP, with range requests and CORS")
     p.add_argument("out_dir")
     p.add_argument("--host", default="127.0.0.1")
@@ -108,6 +112,10 @@ def main(argv=None):
                       upload=args.upload, jobs=args.jobs)
         print(json.dumps(stats, indent=1))
 
+    elif args.command == "pack":
+        from .static import pack
+
+        print(json.dumps(pack(args.static_dir, args.out_dir)))
     elif args.command == "serve-static":
         from .static import serve
 

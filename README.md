@@ -55,9 +55,17 @@ notes, ticks, tempo).
 uv run what-the-midi static data/db data/static       # 2 trees; --modes exact to build one at a time
 uv run what-the-midi serve-static data/static         # a local copy, port 8766 (or: aws s3 sync to a bucket)
 uv run what-the-midi static data/db data/static --upload s3://<bucket>/static/v3/all   # sends and deletes each part: less disk
+uv run what-the-midi pack data/static data/static-pack   # one file, for Hugging Face (below)
 # http://127.0.0.1:8765/?backend=static&static=<url>
 node bench/parity.mjs --server http://127.0.0.1:8765 --static data/static
 ```
+
+**Hugging Face** hosts the full index for free:
+`https://huggingface.co/datasets/louisabraham/what-the-midi-index/resolve/main`.
+It redirects each GET to an address of its CDN, valid for 1 hour for the
+whole file. So `pack` puts the index in one file (at most 50 GB there): the
+reader needs one redirect, then reads directly from the CDN. For a CDN that
+caches whole files (Cloudflare: 512 MB at most), keep the files of 256 MiB.
 
 The page "Sources" (`web/sources.html`) lists the collections and explains
 the processing. Its numbers come from `collect/run.py report data/db-all`.

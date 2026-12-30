@@ -122,6 +122,10 @@ def test_reader_equals_brute_force(tmp_path, db_dir, melodies, leaf, fanout, key
     assert set(json.loads((out / "manifest.json").read_text())["modes"]) == set(MODES)
     check(db_dir, out, melodies, tmp_path, k)
     check(db_dir, out, melodies, tmp_path, k, {"cacheBytes": 0})  # each new entry removes the others
+    one = tmp_path / "one"
+    static.pack(out, one)
+    assert {f.name for f in one.iterdir()} == {"index.bin", "manifest.json"}
+    check(db_dir, one, melodies, tmp_path, k)
 
 
 def test_two_parts_and_groups(tmp_path, two_parts, melodies, monkeypatch):
@@ -135,6 +139,42 @@ def test_two_parts_and_groups(tmp_path, two_parts, melodies, monkeypatch):
     assert stats["notes"] == sum(len(p) + 1 for p in melodies.values() if p)
     assert sum(stats["bytes"].values()) == stats["total_bytes"] - (out / "manifest.json").stat().st_size
     check(two_parts, out, melodies, tmp_path, 4)
+
+
+def test_store_keeps_the_address_of_a_redirect():
+    """After a redirect, the range GETs go to the new address; when it fails
+    (an error or no answer), the store asks the host again."""
+    script = """
+        import { httpStore } from './web/src/lib/static-index.js';
+        const calls = [];
+        let n = 0, old = null;
+        const fetch = async (url, init) => {
+          calls.push(url);
+          const direct = url.startsWith('cdn');
+          if (url === 'cdn/a?1') { if (old === 'error') return { ok: false, status: 403, statusText: '' }; if (old) throw new TypeError('network'); }
+          const [from, to] = init.headers.Range.match(/\\d+/g).map(Number);
+          const b = Uint8Array.from({ length: to - from + 1 }, (_, i) => from + i);
+          return { ok: true, status: 206, redirected: !direct, url: direct ? url : `cdn/a?${++n}`, arrayBuffer: async () => b.buffer };
+        };
+        const out = [];
+        for (old of [null, 'error', 'network']) {
+          calls.length = n = 0;
+          const store = httpStore('host/', { fetch });
+          const now = old; old = null;
+          const got = [await store.getRange('a', 0, 2), await store.getRange('a', 5, 2)];
+          old = now;
+          got.push(await store.getRange('a', 7, 2), await store.getRange('a', 9, 1));
+          out.push({ calls: [...calls], got: got.map((b) => [...b]) });
+        }
+        console.log(JSON.stringify(out));
+    """
+    run = subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    good, *failed = json.loads(run.stdout)
+    assert good["calls"] == ["host/a"] + ["cdn/a?1"] * 3
+    for r in failed:
+        assert r["calls"] == ["host/a", "cdn/a?1", "cdn/a?1", "host/a", "cdn/a?2"]
+    assert all(r["got"] == [[0, 1], [5, 6], [7, 8], [9]] for r in (good, *failed))
 
 
 def test_modes_one_at_a_time(tmp_path, db_dir):

@@ -20,6 +20,9 @@ part_bytes, and nothing is split between 2 parts):
     <mode>/root.bin         the root node of the tree of the mode
     <mode>/L<k>-<part>.bin  the nodes of level k; level 0 holds the leaves
 
+pack() puts all the .bin files in one file, index.bin; "pack" in the
+manifest then has the place of each one.
+
 Each node (the root too) is compressed alone with raw deflate (RFC 1951:
 DecompressionStream('deflate-raw') in a browser). File ids are in rank
 order (collect/build.py), so the results of a search are the smallest file
@@ -81,6 +84,7 @@ import json
 import os
 import re
 import resource
+import shutil
 import struct
 import subprocess
 import sys
@@ -660,6 +664,30 @@ def build(src, out, modes=MODES, leaf=4096, fanout=256, root_max=None, key_min=0
         sink.copy(out / "build.json", keep=True)
         sink.wait()
     return stats
+
+
+def pack(src, out) -> dict:
+    """Writes the static index src as 2 files: index.bin (all the .bin files,
+    one after the other) and manifest.json with "pack": {"file", "at": {name:
+    [start, size]}}. For a host that redirects each file to an address of its
+    CDN (Hugging Face): the reader then needs one redirect for all its GETs."""
+    src, out = Path(src), Path(out)
+    manifest = json.loads((src / "manifest.json").read_text())
+    if "pack" in manifest:
+        raise ValueError(f"{src} is already one file")
+    if out.resolve() == src.resolve():
+        raise ValueError("the output directory must not be the static index")
+    out.mkdir(parents=True, exist_ok=True)
+    at, start = {}, 0
+    with open(out / "index.bin", "wb") as w:
+        for f in sorted(src.rglob("*.bin")):
+            with open(f, "rb") as r:
+                shutil.copyfileobj(r, w, 1 << 24)
+            at[f.relative_to(src).as_posix()] = [start, w.tell() - start]
+            start = w.tell()
+    manifest["pack"] = {"file": "index.bin", "at": at}
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    return {"files": len(at), "bytes": start}
 
 
 def serve(out_dir, host="127.0.0.1", port=8766):

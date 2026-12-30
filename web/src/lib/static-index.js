@@ -82,22 +82,37 @@ export async function retryNetwork(fn) {
   }
 }
 
-/** GETs <base>/<key>: a public bucket, a CDN, a static server. */
+/**
+ * GETs <base>/<key>: a public bucket, a CDN, a static server. Some hosts
+ * (Hugging Face) redirect each GET to an address of their CDN that is valid
+ * for the whole file for some time: the range GETs after the first one go
+ * directly to that address, until it fails.
+ */
 export function httpStore(base, { headers = {}, fetch: f = (...a) => globalThis.fetch(...a) } = {}) {
   base = base.replace(/\/+$/, '');
-  const load = (key, init) =>
-    retryNetwork(async () => {
-      const res = await f(`${base}/${key}`, init);
-      if (!res.ok) throw new Error(`GET ${key}: ${res.status} ${res.statusText}`);
-      return { res, b: new Uint8Array(await res.arrayBuffer()) };
-    });
+  const addresses = new Map(); // key -> the address after the redirect
+  const load = async (key, url, init) => {
+    const res = await f(url, init);
+    if (!res.ok) throw new Error(`GET ${key}: ${res.status} ${res.statusText}`);
+    return { res, b: new Uint8Array(await res.arrayBuffer()) };
+  };
   return {
     async get(key) {
-      return (await load(key, { headers })).b;
+      return (await retryNetwork(() => load(key, `${base}/${key}`, { headers }))).b;
     },
     async getRange(key, off, n) {
       // no-store: with its cache, Chrome does the GETs of one file one after the other (100 GETs: 10 s, not 1 s)
-      const { res, b } = await load(key, { cache: 'no-store', headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } });
+      const init = { cache: 'no-store', headers: { ...headers, Range: `bytes=${off}-${off + n - 1}` } };
+      const address = addresses.get(key);
+      if (address) {
+        try {
+          const { res, b } = await load(key, address, init);
+          if (res.status === 206) return b;
+        } catch { /* too old: ask for a new address */ }
+        if (addresses.get(key) === address) addresses.delete(key);
+      }
+      const { res, b } = await retryNetwork(() => load(key, `${base}/${key}`, init));
+      if (res.redirected) addresses.set(key, res.url);
       return res.status === 206 ? b : b.subarray(off, off + n); // a server that ignores Range
     },
   };
@@ -239,6 +254,8 @@ export class StaticIndex {
   }
 
   async get(key) {
+    const packed = this.m?.pack?.at[key];
+    if (packed) return this.range(key, 0, packed[1]);
     const b = await this.store.get(this.prefix + key);
     if (!b) throw new Error(`no object ${this.prefix + key}`);
     this.stats.requests++;
@@ -247,6 +264,11 @@ export class StaticIndex {
   }
 
   async range(key, off, n) {
+    const pack = this.m.pack; // all the objects in one file (static.py pack()): at[key] = [start, size]
+    if (pack) {
+      off += pack.at[key][0];
+      key = pack.file;
+    }
     const b = await this.store.getRange(this.prefix + key, off, n);
     if (!b || b.length !== n) throw new Error(`${this.prefix + key}: ${b?.length} bytes at ${off}, expected ${n}`);
     this.stats.requests++;
